@@ -2,19 +2,25 @@ input:
   nats_jetstream_nak_delay:
     urls: [ "${NATS_URL:nats://127.0.0.1:4222}" ]
     subject: demo.>
-    stream: DEMO  # created on first start
+    stream: DEMO
     durable: demo
-    nak_delay: 10s
+    create_if_not_exists: true  # no need for `nats stream add`
+    nak_delay: 5s
+    nak_backoff_multiplier: 2   # 5s, 10s, 20s, 40s, ...
+    nak_max_delay: 1m
 
 pipeline:
   processors:
-    # Messages containing "fail" error out and come back 10s later.
+    # Messages containing "fail" error out and come back later.
     - mapping: |
         root = if content().string().contains("fail") {
           throw("simulated failure")
         } else {
           content()
         }
+    - log:
+        level: INFO
+        message: 'delivery ${! @nats_num_delivered } of "${! content() }"'
 
 output:
   # reject_errored NAKs failed messages instead of acking them.

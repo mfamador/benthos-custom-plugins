@@ -22,7 +22,7 @@ import (
 	_ "github.com/mfamador/benthos-custom-plugins/input"
 )
 
-const waitTimeout = 20 * time.Second
+const waitTimeout = 30 * time.Second
 
 var natsURL string
 
@@ -70,6 +70,9 @@ func initScenario(sc *godog.ScenarioContext) {
 
 	sc.Step(`^there is no JetStream stream "([^"]*)"$`, w.noStream)
 	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
+	sc.Step(`^a JetStream stream "([^"]*)" on subjects "([^"]*)"$`, w.addStream)
+	sc.Step(`^a durable consumer "([^"]*)" on "([^"]*)" with max_ack_pending (\d+)$`, w.addConsumer)
+	sc.Step(`^the consumer "([^"]*)" on "([^"]*)" has max_ack_pending (\d+)$`, w.consumerHasMaxAckPending)
 	sc.Step(`^the pipeline "([^"]*)" is running$`, w.runPipeline)
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)"$`, w.publish)
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)" with nak_delay_until (\d+)s from now$`, w.publishWithDelayUntil)
@@ -116,6 +119,39 @@ func (w *world) streamExists(name, subjects string) error {
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("stream %s not created: %w", name, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (w *world) addStream(name, subjects string) error {
+	_, err := w.js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{subjects}, Storage: nats.MemoryStorage})
+	return err
+}
+
+func (w *world) addConsumer(name, stream string, maxAckPending int) error {
+	_, err := w.js.AddConsumer(stream, &nats.ConsumerConfig{
+		Durable:        name,
+		DeliverSubject: nats.NewInbox(),
+		AckPolicy:      nats.AckExplicitPolicy,
+		AckWait:        30 * time.Second,
+		MaxAckPending:  maxAckPending,
+	})
+	return err
+}
+
+func (w *world) consumerHasMaxAckPending(name, stream string, want int) error {
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		info, err := w.js.ConsumerInfo(stream, name)
+		if err == nil && info.Config.MaxAckPending == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("consumer %s has max_ack_pending %d, want %d", name, info.Config.MaxAckPending, want)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
