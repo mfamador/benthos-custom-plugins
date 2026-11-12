@@ -12,7 +12,7 @@ pipeline:
         root = if content().string().contains("fail") {
           throw("simulated failure")
         } else {
-          this
+          content()
         }
 
 output:

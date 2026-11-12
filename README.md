@@ -26,6 +26,36 @@ nats pub demo.b 'please fail'       # fails, redelivered every 10s
 nats pub demo.c 'fail' -H "nak_delay_until:$(( $(date +%s) + 30 ))"  # held for 30s
 ```
 
+You should see:
+
+```text
+hello / {"ok":1}   printed once
+please fail        fails, redelivered 10s later, and again every 10s
+fail               held for 30s, then every 10s after that
+```
+
+## Integration tests
+
+[godog](https://github.com/cucumber/godog) runs the scenarios in [`test/features/nak_delay.feature`](test/features/nak_delay.feature) against the example pipeline [`test/pipelines/nak_delay.yaml`](test/pipelines/nak_delay.yaml). The pipeline has `nak_delay: 2s`, and messages containing "fail" fail on their first two deliveries. [testcontainers](https://golang.testcontainers.org/modules/nats/) starts NATS, so Docker must be running. Nothing else needs to be set up.
+
+```sh
+go test -tags integration -v ./test/
+```
+
+| Scenario | Checks |
+|---|---|
+| Successful message | Processed after 1 delivery |
+| Failed message | Processed after 3 deliveries, at least 2s apart (`nak_delay`) |
+| `nak_delay_until` header | The 2nd delivery comes at least 4s after the 1st, so the header overrides `nak_delay` |
+
+The test builds the stream in-process. It takes the pipeline file's `input` and `processors`, then replaces the output with a function that records every delivery. That function returns the processing error, so the input NAKs the message, the same way `reject_errored` does in `config.yaml`.
+
+To run one scenario:
+
+```sh
+go test -tags integration -v ./test/ -run 'TestFeatures/A_failed_message'
+```
+
 ## How a custom input works
 
 1. Define a `service.ConfigSpec`.
