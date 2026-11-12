@@ -2,6 +2,7 @@ input:
   nats_jetstream_nak_delay:
     urls: [ "${NATS_URL}" ]
     subject: demo.>
+    stream: DEMO
     durable: test
     nak_delay: 2s
 

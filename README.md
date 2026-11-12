@@ -7,13 +7,13 @@ A minimal custom [Redpanda Connect](https://github.com/redpanda-data/connect) / 
 | Field | Default | Description |
 |---|---|---|
 | `nak_delay` | `0s` | How long to wait before a failed message is redelivered |
+| `create_stream` | `true` | Creates `stream` on `subject` when it doesn't exist, so no `nats stream add` is needed |
 | `nak_delay_until_header` | `nak_delay_until` | Header holding a unix timestamp (in seconds). A failed message is held until that time. It takes precedence over `nak_delay`. |
 
 ## Run the demo
 
 ```sh
 docker run -d --name demo-nats -p 4222:4222 nats:2.12-alpine -js
-nats stream add DEMO --subjects 'demo.>' --defaults
 
 go build -o bin/benthos . && ./bin/benthos -c config.yaml
 ```
@@ -44,6 +44,7 @@ go test -tags integration -v ./test/
 
 | Scenario | Checks |
 |---|---|
+| Stream auto-create | The input creates `DEMO` on `demo.>` |
 | Successful message | Processed after 1 delivery |
 | Failed message | Processed after 3 deliveries, at least 2s apart (`nak_delay`) |
 | `nak_delay_until` header | The 2nd delivery comes at least 4s after the 1st, so the header overrides `nak_delay` |

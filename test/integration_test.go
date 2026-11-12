@@ -68,7 +68,8 @@ type world struct {
 func initScenario(sc *godog.ScenarioContext) {
 	w := &world{deliveries: map[string][]delivery{}}
 
-	sc.Step(`^a JetStream stream "([^"]*)" on subjects "([^"]*)"$`, w.streamExists)
+	sc.Step(`^there is no JetStream stream "([^"]*)"$`, w.noStream)
+	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
 	sc.Step(`^the pipeline "([^"]*)" is running$`, w.runPipeline)
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)"$`, w.publish)
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)" with nak_delay_until (\d+)s from now$`, w.publishWithDelayUntil)
@@ -87,8 +88,9 @@ func initScenario(sc *godog.ScenarioContext) {
 	})
 }
 
-// streamExists recreates the stream so every scenario starts empty.
-func (w *world) streamExists(name, subjects string) error {
+// noStream deletes the stream so every scenario starts empty and the input
+// has to create it.
+func (w *world) noStream(name string) error {
 	var err error
 	if w.nc, err = nats.Connect(natsURL); err != nil {
 		return err
@@ -99,8 +101,24 @@ func (w *world) streamExists(name, subjects string) error {
 	if err = w.js.DeleteStream(name); err != nil && !errors.Is(err, nats.ErrStreamNotFound) {
 		return err
 	}
-	_, err = w.js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{subjects}})
-	return err
+	return nil
+}
+
+func (w *world) streamExists(name, subjects string) error {
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		info, err := w.js.StreamInfo(name)
+		if err == nil {
+			if got := info.Config.Subjects; len(got) != 1 || got[0] != subjects {
+				return fmt.Errorf("stream %s has subjects %v, want [%s]", name, got, subjects)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("stream %s not created: %w", name, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (w *world) runPipeline(path string) error {
@@ -167,7 +185,9 @@ func (w *world) publish(body, subject string) error {
 func (w *world) publishWithDelayUntil(body, subject string, secs int) error {
 	msg := nats.NewMsg(subject)
 	msg.Data = []byte(body)
-	msg.Header.Set("nak_delay_until", strconv.FormatInt(time.Now().Add(time.Duration(secs)*time.Second).Unix(), 10))
+	// Rounded up: the header has whole seconds, so truncating could undershoot.
+	until := time.Now().Add(time.Duration(secs)*time.Second + time.Second - 1).Unix()
+	msg.Header.Set("nak_delay_until", strconv.FormatInt(until, 10))
 	_, err := w.js.PublishMsg(msg)
 	return err
 }

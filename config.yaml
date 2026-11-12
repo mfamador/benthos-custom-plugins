@@ -2,6 +2,7 @@ input:
   nats_jetstream_nak_delay:
     urls: [ "${NATS_URL:nats://127.0.0.1:4222}" ]
     subject: demo.>
+    stream: DEMO  # created on first start
     durable: demo
     nak_delay: 10s
 

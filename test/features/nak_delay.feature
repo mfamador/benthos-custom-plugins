@@ -3,8 +3,11 @@ Feature: NATS JetStream input with NAK delay
   not immediately.
 
   Background:
-    Given a JetStream stream "DEMO" on subjects "demo.>"
+    Given there is no JetStream stream "DEMO"
     And the pipeline "pipelines/nak_delay.yaml" is running
+
+  Scenario: The input creates the stream
+    Then the stream "DEMO" exists on subjects "demo.>"
 
   Scenario: A successful message is delivered once
     When I publish "hello" to "demo.ok"

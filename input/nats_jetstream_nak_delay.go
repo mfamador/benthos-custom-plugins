@@ -38,6 +38,9 @@ func configSpec() *service.ConfigSpec {
 		Field(service.NewStringField("subject").
 			Example("orders.>")).
 		Field(service.NewStringField("stream").Optional()).
+		Field(service.NewBoolField("create_stream").
+			Description("Create `stream` on `subject` if it doesn't exist yet.").
+			Default(true)).
 		Field(service.NewStringField("durable").Optional()).
 		Field(service.NewDurationField("ack_wait").Default("30s")).
 		Field(service.NewIntField("max_ack_pending").Default(1024)).
@@ -61,6 +64,7 @@ type reader struct {
 	urls          []string
 	subject       string
 	stream        string
+	createStream  bool
 	durable       string
 	ackWait       time.Duration
 	maxAckPending int
@@ -87,6 +91,9 @@ func newReader(conf *service.ParsedConfig, mgr *service.Resources) (*reader, err
 		if r.stream, err = conf.FieldString("stream"); err != nil {
 			return nil, err
 		}
+	}
+	if r.createStream, err = conf.FieldBool("create_stream"); err != nil {
+		return nil, err
 	}
 	if conf.Contains("durable") {
 		if r.durable, err = conf.FieldString("durable"); err != nil {
@@ -125,6 +132,11 @@ func (r *reader) Connect(_ context.Context) error {
 		return err
 	}
 
+	if err := r.ensureStream(js); err != nil {
+		conn.Close()
+		return err
+	}
+
 	opts := []nats.SubOpt{
 		nats.ManualAck(),
 		nats.AckWait(r.ackWait),
@@ -143,6 +155,21 @@ func (r *reader) Connect(_ context.Context) error {
 		return err
 	}
 	r.conn, r.sub = conn, sub
+	return nil
+}
+
+func (r *reader) ensureStream(js nats.JetStreamContext) error {
+	if r.stream == "" || !r.createStream {
+		return nil
+	}
+	_, err := js.StreamInfo(r.stream)
+	if !errors.Is(err, nats.ErrStreamNotFound) {
+		return err
+	}
+	if _, err = js.AddStream(&nats.StreamConfig{Name: r.stream, Subjects: []string{r.subject}}); err != nil {
+		return err
+	}
+	r.log.Infof("created stream %s on %s", r.stream, r.subject)
 	return nil
 }
 
