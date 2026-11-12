@@ -1,31 +1,101 @@
+# Retries with backoff, as in readings-digestor: a failed message is
+# republished to demo.retry with num_retries and nak_delay_until headers, and
+# the input holds it (NAK with delay) until that time. The pipeline owns the
+# backoff, so it can be linear or exponential.
+#
+#   RETRY_BACKOFF       exponential | linear      (default exponential)
+#   RETRY_INTERVAL      first delay in seconds     (default 5)
+#   MAX_RETRY_INTERVAL  cap in seconds             (default 60)
+#   MAX_RETRIES         then dead letter           (default 5)
+
 input:
   nats_jetstream_nak_delay:
-    urls: [ "${NATS_URL:nats://127.0.0.1:4222}" ]
+    urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
     subject: demo.>
     stream: DEMO
     durable: demo
-    create_if_not_exists: true  # no need for `nats stream add`
+    create_if_not_exists: true # no need for `nats stream add`
+    # Only when a retry can't be published: then the message itself is NAKed.
     nak_delay: 5s
-    nak_backoff_multiplier: 2   # 5s, 10s, 20s, 40s, ...
-    nak_max_delay: 1m
 
 pipeline:
   processors:
-    # Messages containing "fail" error out and come back later.
     - mapping: |
-        root = if content().string().contains("fail") {
-          throw("simulated failure")
-        } else {
-          content()
-        }
-    - log:
-        level: INFO
-        message: 'delivery ${! @nats_num_delivered } of "${! content() }"'
+        meta num_retries = @num_retries.number().or(0)
+        meta time_to_process = @nak_delay_until.number().or(0) - timestamp_unix()
+    # Not due yet: skip the work, the output NAKs it until nak_delay_until.
+    - switch:
+        - check: '@time_to_process <= 0'
+          processors:
+            # The "work": "fail" always fails, "flaky" succeeds on the 3rd retry.
+            - mapping: |
+                let body = content().string()
+                root = if $body.contains("fail") || ($body.contains("flaky") && @num_retries < 3) {
+                  throw("simulated failure")
+                } else {
+                  content()
+                }
 
 output:
-  # reject_errored NAKs failed messages instead of acking them.
-  reject_errored:
-    stdout: {}
+  switch:
+    cases:
+      - check: '@time_to_process > 0'
+        output:
+          reject: "not due for ${! @time_to_process }s"
+      - check: 'errored() && @num_retries < env("MAX_RETRIES").number().or(5)'
+        output:
+          resource: retry
+      - check: errored()
+        output:
+          resource: dead_letter
+      - output:
+          resource: done
+
+output_resources:
+  - label: retry
+    nats_jetstream:
+      urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+      subject: demo.retry
+      headers:
+        num_retries: ${! @num_retries }
+        nak_delay_until: ${! @nak_delay_until }
+    processors:
+      - mapping: |
+          let n = @num_retries + 1
+          let base = env("RETRY_INTERVAL").number().or(5)
+          let delay = if env("RETRY_BACKOFF").or("exponential") == "linear" {
+            $base * $n
+          } else {
+            $base * 2.pow($n - 1)
+          }
+          let delay = [$delay, env("MAX_RETRY_INTERVAL").number().or(60)].min()
+          meta num_retries = $n
+          meta nak_delay_until = (timestamp_unix() + $delay).int64()
+      - log:
+          level: WARN
+          message: 'retry ${! @num_retries } of "${! content() }" in ${! @nak_delay_until.number() - timestamp_unix() }s: ${! error() }'
+
+  - label: dead_letter
+    nats:
+      urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+      subject: dead.demo
+      headers:
+        num_retries: ${! @num_retries }
+    processors:
+      - log:
+          level: ERROR
+          message: 'giving up on "${! content() }" after ${! @num_retries } retries: ${! error() }'
+
+  - label: done
+    nats:
+      urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+      subject: done.demo
+      headers:
+        num_retries: ${! @num_retries }
+    processors:
+      - log:
+          level: INFO
+          message: 'processed "${! content() }" after ${! @num_retries } retries'
 
 logger:
   level: INFO

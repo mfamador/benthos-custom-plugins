@@ -8,21 +8,34 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cucumber/godog"
 	"github.com/nats-io/nats.go"
+	_ "github.com/redpanda-data/benthos/v4/public/components/io"
 	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	_ "github.com/redpanda-data/connect/v4/public/components/nats"
 	tcnats "github.com/testcontainers/testcontainers-go/modules/nats"
-	"gopkg.in/yaml.v3"
 
 	_ "github.com/mfamador/benthos-custom-plugins/input"
 )
 
-const waitTimeout = 30 * time.Second
+const (
+	examplePipeline = "../config.yaml"
+	waitTimeout     = 30 * time.Second
+)
+
+// Shorter than config.yaml's defaults so the scenarios run in seconds.
+var testEnv = map[string]string{
+	"RETRY_INTERVAL":     "1",
+	"MAX_RETRY_INTERVAL": "60",
+	"MAX_RETRIES":        "3",
+	"RETRY_BACKOFF":      "exponential",
+}
 
 var natsURL string
 
@@ -51,9 +64,12 @@ func TestFeatures(t *testing.T) {
 	}
 }
 
-type delivery struct {
-	at  time.Time
-	err error
+// event is a message seen on one of the pipeline's output subjects.
+type event struct {
+	at      time.Time
+	body    string
+	retries int
+	until   int64
 }
 
 type world struct {
@@ -61,24 +77,28 @@ type world struct {
 	js     nats.JetStreamContext
 	stream *service.Stream
 
-	mu         sync.Mutex
-	deliveries map[string][]delivery
+	mu     sync.Mutex
+	events map[string][]event // by subject
 }
 
 func initScenario(sc *godog.ScenarioContext) {
-	w := &world{deliveries: map[string][]delivery{}}
+	w := &world{events: map[string][]event{}}
 
 	sc.Step(`^there is no JetStream stream "([^"]*)"$`, w.noStream)
-	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
 	sc.Step(`^a JetStream stream "([^"]*)" on subjects "([^"]*)"$`, w.addStream)
 	sc.Step(`^a durable consumer "([^"]*)" on "([^"]*)" with max_ack_pending (\d+)$`, w.addConsumer)
-	sc.Step(`^the consumer "([^"]*)" on "([^"]*)" has max_ack_pending (\d+)$`, w.consumerHasMaxAckPending)
-	sc.Step(`^the pipeline "([^"]*)" is running$`, w.runPipeline)
+	sc.Step(`^the example pipeline is running$`, func() error { return w.runPipeline(nil) })
+	sc.Step(`^the example pipeline is running with:$`, w.runPipeline)
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)"$`, w.publish)
-	sc.Step(`^I publish "([^"]*)" to "([^"]*)" with nak_delay_until (\d+)s from now$`, w.publishWithDelayUntil)
-	sc.Step(`^"([^"]*)" is processed after (\d+) deliver(?:y|ies)$`, w.processedAfter)
-	sc.Step(`^the deliveries of "([^"]*)" are at least (\d+)s apart$`, w.deliveriesApart)
-	sc.Step(`^delivery (\d+) of "([^"]*)" is at least (\d+)s after delivery (\d+)$`, w.deliveryAfter)
+	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
+	sc.Step(`^the consumer "([^"]*)" on "([^"]*)" has max_ack_pending (\d+)$`, w.consumerHasMaxAckPending)
+	sc.Step(`^"([^"]*)" is processed after (\d+) retries$`, func(body string, n int) error {
+		return w.arrives("done.demo", body, n)
+	})
+	sc.Step(`^"([^"]*)" is dead lettered after (\d+) retries$`, func(body string, n int) error {
+		return w.arrives("dead.demo", body, n)
+	})
+	sc.Step(`^"([^"]*)" is retried after ([\d, ]+) seconds$`, w.retriedAfter)
 
 	sc.After(func(ctx context.Context, _ *godog.Scenario, err error) (context.Context, error) {
 		if w.stream != nil {
@@ -87,12 +107,15 @@ func initScenario(sc *godog.ScenarioContext) {
 		if w.nc != nil {
 			w.nc.Close()
 		}
+		for k := range testEnv {
+			_ = os.Unsetenv(k)
+		}
 		return ctx, err
 	})
 }
 
-// noStream deletes the stream so every scenario starts empty and the input
-// has to create it.
+// noStream connects, watches the output subjects and deletes the stream, so
+// every scenario starts empty and the input has to create it.
 func (w *world) noStream(name string) error {
 	var err error
 	if w.nc, err = nats.Connect(natsURL); err != nil {
@@ -101,27 +124,35 @@ func (w *world) noStream(name string) error {
 	if w.js, err = w.nc.JetStream(); err != nil {
 		return err
 	}
+	for _, subj := range []string{"done.demo", "dead.demo", "demo.retry"} {
+		if _, err = w.nc.Subscribe(subj, w.record); err != nil {
+			return err
+		}
+	}
 	if err = w.js.DeleteStream(name); err != nil && !errors.Is(err, nats.ErrStreamNotFound) {
 		return err
 	}
 	return nil
 }
 
-func (w *world) streamExists(name, subjects string) error {
-	deadline := time.Now().Add(waitTimeout)
-	for {
-		info, err := w.js.StreamInfo(name)
-		if err == nil {
-			if got := info.Config.Subjects; len(got) != 1 || got[0] != subjects {
-				return fmt.Errorf("stream %s has subjects %v, want [%s]", name, got, subjects)
-			}
-			return nil
+func (w *world) record(m *nats.Msg) {
+	retries, _ := strconv.Atoi(m.Header.Get("num_retries"))
+	until, _ := strconv.ParseInt(m.Header.Get("nak_delay_until"), 10, 64)
+	w.mu.Lock()
+	w.events[m.Subject] = append(w.events[m.Subject], event{at: time.Now(), body: string(m.Data), retries: retries, until: until})
+	w.mu.Unlock()
+}
+
+func (w *world) eventsOf(subject, body string) []event {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []event
+	for _, e := range w.events[subject] {
+		if e.body == body {
+			out = append(out, e)
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("stream %s not created: %w", name, err)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
+	return out
 }
 
 func (w *world) addStream(name, subjects string) error {
@@ -140,55 +171,33 @@ func (w *world) addConsumer(name, stream string, maxAckPending int) error {
 	return err
 }
 
-func (w *world) consumerHasMaxAckPending(name, stream string, want int) error {
-	deadline := time.Now().Add(waitTimeout)
-	for {
-		info, err := w.js.ConsumerInfo(stream, name)
-		if err == nil && info.Config.MaxAckPending == want {
-			return nil
+// runPipeline runs config.yaml in-process, with testEnv overridden by the
+// step's table.
+func (w *world) runPipeline(table *godog.Table) error {
+	env := map[string]string{"NATS_URL": natsURL}
+	for k, v := range testEnv {
+		env[k] = v
+	}
+	if table != nil {
+		for _, row := range table.Rows {
+			env[row.Cells[0].Value] = row.Cells[1].Value
 		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("consumer %s has max_ack_pending %d, want %d", name, info.Config.MaxAckPending, want)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
-}
-
-func (w *world) runPipeline(path string) error {
-	conf, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	_ = os.Setenv("NATS_URL", natsURL)
-
-	// Only the input and processors are used: SetYAML would also add the
-	// default reject output next to the consumer func.
-	var spec struct {
-		Input    yaml.Node `yaml:"input"`
-		Pipeline struct {
-			Processors []yaml.Node `yaml:"processors"`
-		} `yaml:"pipeline"`
-	}
-	if err = yaml.Unmarshal([]byte(os.ExpandEnv(string(conf))), &spec); err != nil {
-		return err
-	}
-
-	b := service.NewStreamBuilder()
-	if err = b.SetLoggerYAML("level: WARN"); err != nil {
-		return err
-	}
-	if err = b.AddInputYAML(nodeYAML(&spec.Input)); err != nil {
-		return err
-	}
-	for i := range spec.Pipeline.Processors {
-		if err = b.AddProcessorYAML(nodeYAML(&spec.Pipeline.Processors[i])); err != nil {
+	for k, v := range env {
+		if err := os.Setenv(k, v); err != nil {
 			return err
 		}
 	}
-	if err = b.AddConsumerFunc(w.record); err != nil {
+
+	conf, err := os.ReadFile(examplePipeline)
+	if err != nil {
+		return err
+	}
+	b := service.NewStreamBuilder()
+	if err = b.SetYAML(string(conf)); err != nil {
+		return err
+	}
+	if err = b.SetLoggerYAML("level: WARN"); err != nil {
 		return err
 	}
 	if w.stream, err = b.Build(); err != nil {
@@ -198,75 +207,101 @@ func (w *world) runPipeline(path string) error {
 	return nil
 }
 
-func nodeYAML(n *yaml.Node) string {
-	b, _ := yaml.Marshal(n)
-	return string(b)
-}
-
-// record stores every delivery and returns the processing error, so the
-// input NAKs failed messages.
-func (w *world) record(_ context.Context, m *service.Message) error {
-	body, _ := m.AsBytes()
-	w.mu.Lock()
-	w.deliveries[string(body)] = append(w.deliveries[string(body)], delivery{at: time.Now(), err: m.GetError()})
-	w.mu.Unlock()
-	return m.GetError()
-}
-
 func (w *world) publish(body, subject string) error {
-	_, err := w.js.Publish(subject, []byte(body))
-	return err
+	// The stream may not exist until the input has connected.
+	return eventually(func() error {
+		_, err := w.js.Publish(subject, []byte(body))
+		return err
+	})
 }
 
-func (w *world) publishWithDelayUntil(body, subject string, secs int) error {
-	msg := nats.NewMsg(subject)
-	msg.Data = []byte(body)
-	// Rounded up: the header has whole seconds, so truncating could undershoot.
-	until := time.Now().Add(time.Duration(secs)*time.Second + time.Second - 1).Unix()
-	msg.Header.Set("nak_delay_until", strconv.FormatInt(until, 10))
-	_, err := w.js.PublishMsg(msg)
-	return err
+func (w *world) streamExists(name, subjects string) error {
+	return eventually(func() error {
+		info, err := w.js.StreamInfo(name)
+		if err != nil {
+			return err
+		}
+		if got := info.Config.Subjects; len(got) != 1 || got[0] != subjects {
+			return fmt.Errorf("stream %s has subjects %v, want [%s]", name, got, subjects)
+		}
+		return nil
+	})
 }
 
-func (w *world) get(body string) []delivery {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return append([]delivery(nil), w.deliveries[body]...)
+func (w *world) consumerHasMaxAckPending(name, stream string, want int) error {
+	return eventually(func() error {
+		info, err := w.js.ConsumerInfo(stream, name)
+		if err != nil {
+			return err
+		}
+		if info.Config.MaxAckPending != want {
+			return fmt.Errorf("consumer %s has max_ack_pending %d, want %d", name, info.Config.MaxAckPending, want)
+		}
+		return nil
+	})
 }
 
-func (w *world) processedAfter(body string, n int) error {
-	deadline := time.Now().Add(waitTimeout)
-	for time.Now().Before(deadline) {
-		d := w.get(body)
-		if len(d) > 0 && d[len(d)-1].err == nil {
-			if len(d) != n {
-				return fmt.Errorf("%q processed after %d deliveries, want %d", body, len(d), n)
+func (w *world) arrives(subject, body string, retries int) error {
+	return eventually(func() error {
+		got := w.eventsOf(subject, body)
+		if len(got) == 0 {
+			return fmt.Errorf("%q not on %s", body, subject)
+		}
+		if got[0].retries != retries {
+			return fmt.Errorf("%q on %s after %d retries, want %d", body, subject, got[0].retries, retries)
+		}
+		return nil
+	})
+}
+
+// retriedAfter checks each retry's nak_delay_until is the expected delay
+// after it was published, and that the next retry waited for it.
+func (w *world) retriedAfter(body, list string) error {
+	var delays []int
+	for _, s := range strings.Split(list, ",") {
+		d, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return err
+		}
+		delays = append(delays, d)
+	}
+
+	var retries []event
+	if err := eventually(func() error {
+		retries = w.eventsOf("demo.retry", body)
+		if len(retries) < len(delays) {
+			return fmt.Errorf("%q retried %d times, want %d", body, len(retries), len(delays))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	for i, want := range delays {
+		r := retries[i]
+		if r.retries != i+1 {
+			return fmt.Errorf("retry %d has num_retries %d", i+1, r.retries)
+		}
+		// nak_delay_until has whole seconds, so allow one second of truncation.
+		if got := r.until - r.at.Unix(); got < int64(want)-1 || got > int64(want) {
+			return fmt.Errorf("retry %d scheduled %ds ahead, want %ds", i+1, got, want)
+		}
+		if i+1 < len(retries) {
+			if gap := retries[i+1].at.Sub(r.at); gap < time.Duration(want-1)*time.Second {
+				return fmt.Errorf("retry %d came %s after retry %d, want about %ds", i+2, gap.Round(time.Millisecond), i+1, want)
 			}
-			return nil
+		}
+	}
+	return nil
+}
+
+func eventually(f func() error) error {
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		err := f()
+		if err == nil || time.Now().After(deadline) {
+			return err
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("%q not processed within %s (%d deliveries)", body, waitTimeout, len(w.get(body)))
-}
-
-func (w *world) deliveriesApart(body string, secs int) error {
-	d := w.get(body)
-	for i := 1; i < len(d); i++ {
-		if err := w.deliveryAfter(i+1, body, secs, i); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *world) deliveryAfter(later int, body string, secs, earlier int) error {
-	d := w.get(body)
-	if later > len(d) || earlier < 1 {
-		return fmt.Errorf("%q has only %d deliveries", body, len(d))
-	}
-	gap := d[later-1].at.Sub(d[earlier-1].at)
-	if gap < time.Duration(secs)*time.Second {
-		return fmt.Errorf("delivery %d of %q came %s after delivery %d, want at least %ds", later, body, gap.Round(time.Millisecond), earlier, secs)
-	}
-	return nil
 }
