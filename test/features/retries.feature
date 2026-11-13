@@ -1,6 +1,6 @@
 Feature: Retries with backoff through nak_delay_until
   A failed message is republished with num_retries and nak_delay_until
-  headers, and the input holds it until then. The pipeline (config.yaml)
+  headers, and the input holds it until then. The pipeline (config/pipeline.yaml)
   decides the backoff.
 
   Background:

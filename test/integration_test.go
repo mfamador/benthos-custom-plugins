@@ -25,16 +25,17 @@ import (
 )
 
 const (
-	examplePipeline = "../config.yaml"
+	examplePipeline = "../config/pipeline.yaml"
 	waitTimeout     = 30 * time.Second
 )
 
-// Shorter than config.yaml's defaults so the scenarios run in seconds.
+// Shorter than pipeline.yaml's defaults so the scenarios run in seconds.
 var testEnv = map[string]string{
 	"RETRY_INTERVAL":     "1",
 	"MAX_RETRY_INTERVAL": "60",
 	"MAX_RETRIES":        "3",
 	"RETRY_BACKOFF":      "exponential",
+	"SUCCESS_RATE":       "1",
 }
 
 var natsURL string
@@ -171,7 +172,7 @@ func (w *world) addConsumer(name, stream string, maxAckPending int) error {
 	return err
 }
 
-// runPipeline runs config.yaml in-process, with testEnv overridden by the
+// runPipeline runs pipeline.yaml in-process, with testEnv overridden by the
 // step's table.
 func (w *world) runPipeline(table *godog.Table) error {
 	env := map[string]string{"NATS_URL": natsURL}

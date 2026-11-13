@@ -1,0 +1,22 @@
+# Publishes "order N" to demo.in every PRODUCE_INTERVAL (default 2s), so the
+# pipeline has something to retry. Run it next to config/pipeline.yaml.
+
+input:
+  generate:
+    interval: ${PRODUCE_INTERVAL:2s}
+    mapping: root = "order %d".format(counter())
+
+output:
+  nats_jetstream:
+    urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+    subject: demo.in
+  processors:
+    - log:
+        level: INFO
+        message: 'published "${! content() }"'
+
+http:
+  enabled: false
+
+logger:
+  level: INFO

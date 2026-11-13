@@ -27,10 +27,12 @@ pipeline:
     - switch:
         - check: '@time_to_process <= 0'
           processors:
-            # The "work": "fail" always fails, "flaky" succeeds on the 3rd retry.
+            # The "work": "fail" always fails, "flaky" succeeds on the 3rd retry,
+            # anything else succeeds with probability SUCCESS_RATE.
             - mapping: |
                 let body = content().string()
-                root = if $body.contains("fail") || ($body.contains("flaky") && @num_retries < 3) {
+                let unlucky = random_int(seed: timestamp_unix_nano(), max: 99) >= env("SUCCESS_RATE").number().or(0.3) * 100
+                root = if $body.contains("fail") || ($body.contains("flaky") && @num_retries < 3) || (!$body.contains("flaky") && $unlucky) {
                   throw("simulated failure")
                 } else {
                   content()
@@ -97,5 +99,8 @@ output_resources:
           level: INFO
           message: 'processed "${! content() }" after ${! @num_retries } retries'
 
+http:
+  enabled: false
+
 logger:
-  level: INFO
+  level: ${LOG_LEVEL:DEBUG}

@@ -1,20 +1,3 @@
-// Copyright 2026 Marco Amador
-//
-// Based on the nats_jetstream input of Redpanda Connect
-// (internal/impl/nats/input_jetstream.go), Copyright 2024 Redpanda Data, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 // Package input holds custom Benthos inputs.
 package input
 
@@ -40,7 +23,7 @@ func configSpec() *service.ConfigSpec {
 On top of the upstream ` + "`nats_jetstream`" + ` input this one:
 
 - Delays a failed message until the unix time in the ` + "`nak_delay_until_header`" + ` header, so the
-  pipeline decides the backoff (see config.yaml).
+  pipeline decides the backoff (see config/pipeline.yaml).
 - NAKs other failed messages with a fixed ` + "`nak_delay`" + `.
 - Creates the stream when it doesn't exist (` + "`create_if_not_exists`" + `).
 - Updates an existing durable consumer whose ` + "`max_ack_pending`" + ` or ` + "`ack_wait`" + ` changed.
@@ -435,11 +418,14 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 
 	return msg, func(_ context.Context, res error) error {
 		if res == nil {
+			r.log.Debugf("ack %s %q", m.Subject, m.Data)
 			return m.Ack()
 		}
 		if d := r.nakDelayFor(m.Header); d > 0 {
+			r.log.Debugf("nak %s %q, redelivery in %s: %v", m.Subject, m.Data, d.Round(time.Millisecond), res)
 			return m.NakWithDelay(d)
 		}
+		r.log.Debugf("nak %s %q, redelivery now: %v", m.Subject, m.Data, res)
 		return m.Nak()
 	}, nil
 }

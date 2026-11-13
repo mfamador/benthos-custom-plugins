@@ -13,7 +13,7 @@ A custom [Redpanda Connect](https://github.com/redpanda-data/connect) / Benthos 
 
 ## Retries with backoff
 
-The input has no backoff setting: the pipeline decides the backoff. [`config.yaml`](config.yaml) uses the same pattern as readings-digestor:
+The input has no backoff setting: the pipeline decides the backoff. [`config/pipeline.yaml`](config/pipeline.yaml) uses the same pattern as readings-digestor:
 
 ```mermaid
 flowchart LR
@@ -38,6 +38,8 @@ The backoff is a Bloblang mapping, so linear, exponential or anything else is a 
 | `RETRY_INTERVAL` | `5` | First delay, in seconds |
 | `MAX_RETRY_INTERVAL` | `60` | Cap, in seconds |
 | `MAX_RETRIES` | `5` | Retries before the dead letter |
+| `SUCCESS_RATE` | `0.3` | Chance that the simulated work succeeds, for any message other than `fail` and `flaky` |
+| `LOG_LEVEL` | `DEBUG` | `DEBUG` shows each ack and delayed NAK; `INFO` only the retries |
 
 This works for any source, Kafka included, because the retry lives in NATS rather than in the source. The retry count is a header you own, so a redelivery after an ack-wait timeout or a restart doesn't count as a retry.
 
@@ -69,28 +71,36 @@ Each message gets `nats_subject`, `nats_sequence_stream`, `nats_sequence_consume
 
 ```sh
 docker run -d --name demo-nats -p 4222:4222 nats:2.12-alpine -js
+go build -o bin/benthos ./cmd/benthos
 
-go build -o bin/benthos . && ./bin/benthos -c config.yaml
-# or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos -c config.yaml
+./bin/benthos run -w config/pipeline.yaml   # -w reloads it when the file changes
+# or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline.yaml
 ```
 
-In another terminal:
+In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `order 1`, `order 2`, … every 2s (`PRODUCE_INTERVAL`):
+
+```sh
+./bin/benthos run config/producer.yaml
+```
+
+Each order succeeds 30% of the time (`SUCCESS_RATE`), so the pipeline log shows retries getting slower, then a success or the dead letter:
+
+```text
+WARN  retry 1 of "order 3" in 5s: simulated failure
+WARN  retry 2 of "order 3" in 10s: simulated failure
+INFO  processed "order 3" after 2 retries
+...
+ERROR giving up on "order 7" after 5 retries: simulated failure
+```
+
+With `-w`, an edit to `config/pipeline.yaml` (say, the `.or(0.3)` default of `SUCCESS_RATE`, or the backoff mapping) is applied without a restart. Env vars are read at start, so change the defaults in the file instead.
+
+To publish by hand, or watch the results:
 
 ```sh
 nats sub '*.demo'               # watch done.demo and dead.demo
-
-nats pub demo.in hello          # processed, 0 retries
 nats pub demo.in flaky          # fails 3 times, then processed after 3 retries
 nats pub demo.in 'please fail'  # retried after 5s, 10s, 20s, 40s, 60s, then dead lettered
-```
-
-The log shows each retry and when it's scheduled:
-
-```text
-WARN  retry 1 of "please fail" in 5s: simulated failure
-WARN  retry 2 of "please fail" in 10s: simulated failure
-...
-ERROR giving up on "please fail" after 5 retries: simulated failure
 ```
 
 ## Tests
@@ -100,7 +110,7 @@ go test ./...                               # unit tests
 go test -tags integration -v ./test/        # integration tests, needs Docker
 ```
 
-[godog](https://github.com/cucumber/godog) runs [`test/features/retries.feature`](test/features/retries.feature) against the real [`config.yaml`](config.yaml). The scenarios set short env values, such as `RETRY_INTERVAL=1` and `MAX_RETRIES=3`. [testcontainers](https://golang.testcontainers.org/modules/nats/) starts NATS, and the test watches `done.demo`, `dead.demo` and `demo.retry`.
+[godog](https://github.com/cucumber/godog) runs [`test/features/retries.feature`](test/features/retries.feature) against the real [`config/pipeline.yaml`](config/pipeline.yaml). The scenarios set short env values, such as `RETRY_INTERVAL=1` and `MAX_RETRIES=3`. [testcontainers](https://golang.testcontainers.org/modules/nats/) starts NATS, and the test watches `done.demo`, `dead.demo` and `demo.retry`.
 
 | Scenario | Checks |
 |---|---|
@@ -122,7 +132,7 @@ go test -tags integration -v ./test/ -run 'TestFeatures/Linear'
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and on every push to `main`:
 
-- **build:** gofmt, `go mod tidy`, vet, unit tests with `-race`, the binary build, and `benthos lint` of `config.yaml`. The Linux binary is uploaded as an artifact.
+- **build:** gofmt, `go mod tidy`, vet, unit tests with `-race`, the binary build, and `benthos lint` of both configs. The Linux binary is uploaded as an artifact.
 - **integration:** the godog scenarios, with NATS in testcontainers.
 
 ## How a custom input works
@@ -130,7 +140,7 @@ go test -tags integration -v ./test/ -run 'TestFeatures/Linear'
 1. Define a `service.ConfigSpec`.
 2. In `init()`, call `service.MustRegisterInput` with a constructor.
 3. Implement `Connect`, `Read` and `Close`. `Read` returns the message and an `AckFunc`, and the `AckFunc` is where the delayed NAK happens.
-4. Blank-import the package in `main.go`, then call `service.RunCLI`.
+4. Blank-import the package in [`cmd/benthos/main.go`](cmd/benthos/main.go), then call `service.RunCLI`.
 
 ## License
 
