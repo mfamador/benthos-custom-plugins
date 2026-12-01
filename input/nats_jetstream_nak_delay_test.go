@@ -253,3 +253,26 @@ func TestEnsureConsumer(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertJetStreamMetadataWinsOverHeaders(t *testing.T) {
+	r := &reader{log: service.MockResources().Logger(), nakHeader: "nak_delay_until"}
+	m := &nats.Msg{
+		Subject: "demo.retry",
+		Reply:   "$JS.ACK.DEMO.demo.3.10.5.1700000000000000000.0",
+		Sub:     &nats.Subscription{},
+		Header:  nats.Header{},
+	}
+	m.Header.Set("nats_num_delivered", "99")
+	m.Header.Set("num_retries", "2")
+
+	msg, _, err := r.convert(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := msg.MetaGet("nats_num_delivered"); got != "3" {
+		t.Errorf("nats_num_delivered = %q, want JetStream's 3", got)
+	}
+	if got, _ := msg.MetaGet("num_retries"); got != "2" {
+		t.Errorf("num_retries = %q, want the header's 2", got)
+	}
+}

@@ -439,6 +439,12 @@ func (r *reader) next(ctx context.Context, sub *nats.Subscription) (*nats.Msg, e
 
 func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error) {
 	msg := service.NewMessage(m.Data)
+	// Headers first, so a header can't override the nats_* values from JetStream.
+	for k := range m.Header {
+		if v := m.Header.Get(k); v != "" {
+			msg.MetaSet(k, v)
+		}
+	}
 	msg.MetaSet("nats_subject", m.Subject)
 
 	var delivered uint64
@@ -450,11 +456,6 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 		msg.MetaSet("nats_num_pending", strconv.FormatUint(md.NumPending, 10))
 		msg.MetaSet("nats_domain", md.Domain)
 		msg.MetaSet("nats_timestamp_unix_nano", strconv.FormatInt(md.Timestamp.UnixNano(), 10))
-	}
-	for k := range m.Header {
-		if v := m.Header.Get(k); v != "" {
-			msg.MetaSet(k, v)
-		}
 	}
 
 	// The expression sees the message as the input made it, whatever processors do.
