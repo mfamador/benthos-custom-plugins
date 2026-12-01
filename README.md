@@ -15,7 +15,7 @@ A custom [Redpanda Connect](https://github.com/redpanda-data/connect) / Benthos 
 
 ## Retries with backoff
 
-The input has no backoff setting: the pipeline decides the backoff. [`config/pipeline.yaml`](config/pipeline.yaml) uses the same pattern as readings-digestor:
+The input has no backoff setting: the pipeline decides the backoff. [`config/pipeline.yaml`](config/pipeline.yaml) uses the pattern our services use at Anova:
 
 ```mermaid
 flowchart LR

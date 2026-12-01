@@ -1,4 +1,4 @@
-# Retries with backoff, as in readings-digestor: a failed message is
+# Retries with backoff, as in our services at Anova: a failed message is
 # republished to demo.retry with num_retries and nak_delay_until headers, and
 # the input holds it (NAK with delay) until that time. The pipeline owns the
 # backoff, so it can be linear or exponential.
