@@ -2,6 +2,7 @@ package input
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -28,15 +29,15 @@ func TestConfig(t *testing.T) {
 		check   func(t *testing.T, r *reader)
 	}{
 		{name: "defaults", yaml: base + "subject: a\n", check: func(t *testing.T, r *reader) {
-			if r.maxAckPending != 1024 || r.ackWait != 30*time.Second || r.nakDelay != 0 || r.nakHeader != "nak_delay_until" {
+			if r.maxAckPending != 1024 || r.ackWait != 30*time.Second || r.nakDelay != 0 || r.nakBackoff != "constant" || r.nakDelayMax != 0 || r.nakHeader != "nak_delay_until" {
 				t.Errorf("unexpected defaults: %+v", r)
 			}
 			if r.storage != nats.FileStorage || r.numReplicas != 1 || r.maxAge != 336*time.Hour {
 				t.Errorf("unexpected stream defaults: %+v", r)
 			}
 		}},
-		{name: "nak delay", yaml: base + "subject: a\nnak_delay: 1s\nnak_delay_until_header: retry_at\n", check: func(t *testing.T, r *reader) {
-			if r.nakDelay != time.Second || r.nakHeader != "retry_at" {
+		{name: "nak delay", yaml: base + "subject: a\nnak_delay: 1s\nnak_backoff: exponential\nnak_delay_max: 1m\nnak_delay_until_header: retry_at\n", check: func(t *testing.T, r *reader) {
+			if r.nakDelay != time.Second || r.nakBackoff != "exponential" || r.nakDelayMax != time.Minute || r.nakHeader != "retry_at" {
 				t.Errorf("unexpected nak config: %+v", r)
 			}
 		}},
@@ -49,6 +50,7 @@ func TestConfig(t *testing.T) {
 		{name: "missing subject", yaml: base, wantErr: true},
 		{name: "bind without durable", yaml: base + "bind: true\nstream: S\n", wantErr: true},
 		{name: "create without stream", yaml: base + "subject: a\ncreate_if_not_exists: true\n", wantErr: true},
+		{name: "bad backoff", yaml: base + "subject: a\nnak_backoff: fibonacci\n", wantErr: true},
 		{name: "bad deliver", yaml: base + "subject: a\ndeliver: nope\n", wantErr: true},
 	}
 	for _, tt := range tests {
@@ -84,11 +86,47 @@ func TestNakDelayFor(t *testing.T) {
 			if tt.header != "" {
 				h.Set("nak_delay_until", tt.header)
 			}
-			got := r.nakDelayFor(h)
+			got := r.nakDelayFor(h, 1)
 			if got < tt.min || got > tt.max {
 				t.Errorf("got %s, want between %s and %s", got, tt.min, tt.max)
 			}
 		})
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	const s = time.Second
+	tests := []struct {
+		backoff   string
+		delay     time.Duration
+		max       time.Duration
+		delivered uint64
+		want      time.Duration
+	}{
+		{"constant", 5 * s, 0, 4, 5 * s},
+		{"linear", 5 * s, 0, 0, 5 * s},
+		{"linear", 5 * s, 0, 3, 15 * s},
+		{"linear", 5 * s, 12 * s, 3, 12 * s},
+		{"exponential", 5 * s, 0, 1, 5 * s},
+		{"exponential", 5 * s, 0, 4, 40 * s},
+		{"exponential", 5 * s, 60 * s, 5, 60 * s},
+		{"exponential", 0, 60 * s, 5, 0},
+		{"exponential", time.Minute, 0, 1000, math.MaxInt64},
+		{"linear", time.Minute, 0, math.MaxUint64, math.MaxInt64},
+		{"exponential", time.Minute, time.Hour, math.MaxUint64, time.Hour},
+	}
+	for _, tt := range tests {
+		r := &reader{nakDelay: tt.delay, nakBackoff: tt.backoff, nakDelayMax: tt.max}
+		if got := r.backoff(tt.delivered); got != tt.want {
+			t.Errorf("%s %s max %s, delivery %d: got %s, want %s", tt.backoff, tt.delay, tt.max, tt.delivered, got, tt.want)
+		}
+	}
+}
+
+func TestNakDelayForUsesBackoff(t *testing.T) {
+	r := &reader{log: service.MockResources().Logger(), nakDelay: time.Second, nakBackoff: "exponential", nakHeader: "nak_delay_until"}
+	if got := r.nakDelayFor(nats.Header{}, 3); got != 4*time.Second {
+		t.Errorf("got %s, want 4s", got)
 	}
 }
 

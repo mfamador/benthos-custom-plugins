@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,8 @@ On top of the upstream ` + "`nats_jetstream`" + ` input this one:
 
 - Delays a failed message until the unix time in the ` + "`nak_delay_until_header`" + ` header, so the
   pipeline decides the backoff (see config/pipeline.yaml).
-- NAKs other failed messages with a fixed ` + "`nak_delay`" + `.
+- NAKs other failed messages after ` + "`nak_delay`" + `, growing with each delivery when
+  ` + "`nak_backoff`" + ` is ` + "`linear`" + ` or ` + "`exponential`" + ` (see config/pipeline-reject.yaml).
 - Creates the stream when it doesn't exist (` + "`create_if_not_exists`" + `).
 - Updates an existing durable consumer whose ` + "`max_ack_pending`" + ` or ` + "`ack_wait`" + ` changed.
 
@@ -97,6 +99,17 @@ All message headers are added as metadata too.`).
 			Description("Delay before redelivering a failed message without a future `nak_delay_until_header`. `0s` redelivers immediately.").
 			Default("0s").
 			Example("10s")).
+		Field(service.NewStringAnnotatedEnumField("nak_backoff", map[string]string{
+			"constant":    "Always `nak_delay`.",
+			"linear":      "`nak_delay` × the delivery count.",
+			"exponential": "`nak_delay` × 2^(delivery count - 1).",
+		}).
+			Description("How `nak_delay` grows with JetStream's delivery count of the message.").
+			Default("constant")).
+		Field(service.NewDurationField("nak_delay_max").
+			Description("Cap of the `nak_backoff` delay. `0s` is no cap.").
+			Default("0s").
+			Example("1m")).
 		Field(service.NewStringField("nak_delay_until_header").
 			Description("Header with a unix timestamp (seconds) until which a failed message is delayed. A missing, invalid or past one falls back to `nak_delay`.").
 			Default("nak_delay_until")).
@@ -132,8 +145,10 @@ type reader struct {
 	maxBytes     int64
 	maxAge       time.Duration
 
-	nakDelay  time.Duration
-	nakHeader string
+	nakDelay    time.Duration
+	nakBackoff  string
+	nakDelayMax time.Duration
+	nakHeader   string
 
 	log *service.Logger
 
@@ -220,6 +235,15 @@ func newReader(conf *service.ParsedConfig, mgr *service.Resources) (*reader, err
 	}
 
 	if r.nakDelay, err = conf.FieldDuration("nak_delay"); err != nil {
+		return nil, err
+	}
+	if r.nakBackoff, err = conf.FieldString("nak_backoff"); err != nil {
+		return nil, err
+	}
+	if r.nakBackoff != "constant" && r.nakBackoff != "linear" && r.nakBackoff != "exponential" {
+		return nil, fmt.Errorf("nak_backoff %q not recognised", r.nakBackoff)
+	}
+	if r.nakDelayMax, err = conf.FieldDuration("nak_delay_max"); err != nil {
 		return nil, err
 	}
 	if r.nakHeader, err = conf.FieldString("nak_delay_until_header"); err != nil {
@@ -402,7 +426,9 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 	msg := service.NewMessage(m.Data)
 	msg.MetaSet("nats_subject", m.Subject)
 
+	var delivered uint64
 	if md, err := m.Metadata(); err == nil {
+		delivered = md.NumDelivered
 		msg.MetaSet("nats_sequence_stream", strconv.FormatUint(md.Sequence.Stream, 10))
 		msg.MetaSet("nats_sequence_consumer", strconv.FormatUint(md.Sequence.Consumer, 10))
 		msg.MetaSet("nats_num_delivered", strconv.FormatUint(md.NumDelivered, 10))
@@ -421,7 +447,7 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 			r.log.Debugf("ack %s %q", m.Subject, m.Data)
 			return m.Ack()
 		}
-		if d := r.nakDelayFor(m.Header); d > 0 {
+		if d := r.nakDelayFor(m.Header, delivered); d > 0 {
 			r.log.Debugf("nak %s %q, redelivery in %s: %v", m.Subject, m.Data, d.Round(time.Millisecond), res)
 			return m.NakWithDelay(d)
 		}
@@ -430,9 +456,9 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 	}, nil
 }
 
-// nakDelayFor falls back to nak_delay when the header is missing, invalid or
-// in the past: a non-positive delay makes NATS redeliver straight away.
-func (r *reader) nakDelayFor(h nats.Header) time.Duration {
+// nakDelayFor falls back to the nak_backoff delay when the header is missing,
+// invalid or in the past: a non-positive delay makes NATS redeliver straight away.
+func (r *reader) nakDelayFor(h nats.Header, delivered uint64) time.Duration {
 	if v := h.Get(r.nakHeader); v != "" {
 		until, err := strconv.ParseInt(v, 10, 64)
 		if err == nil {
@@ -443,7 +469,35 @@ func (r *reader) nakDelayFor(h nats.Header) time.Duration {
 			r.log.Warnf("ignoring invalid %s header %q", r.nakHeader, v)
 		}
 	}
-	return r.nakDelay
+	return r.backoff(delivered)
+}
+
+// backoff is the delay after the given delivery (1 for the first one).
+func (r *reader) backoff(delivered uint64) time.Duration {
+	n := max(delivered, 1)
+	d := r.nakDelay
+	switch {
+	case d <= 0:
+		return d
+	case r.nakBackoff == "linear":
+		if n > uint64(math.MaxInt64/d) {
+			d = math.MaxInt64
+		} else {
+			d *= time.Duration(n)
+		}
+	case r.nakBackoff == "exponential":
+		for i := uint64(1); i < n && (r.nakDelayMax <= 0 || d < r.nakDelayMax); i++ {
+			if d > math.MaxInt64/2 {
+				d = math.MaxInt64
+				break
+			}
+			d *= 2
+		}
+	}
+	if r.nakDelayMax > 0 && d > r.nakDelayMax {
+		d = r.nakDelayMax
+	}
+	return d
 }
 
 func (r *reader) Close(_ context.Context) error {
