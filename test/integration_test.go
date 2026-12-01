@@ -26,6 +26,7 @@ import (
 
 const (
 	examplePipeline = "../config/pipeline.yaml"
+	rejectPipeline  = "../config/pipeline-reject.yaml"
 	waitTimeout     = 30 * time.Second
 )
 
@@ -78,18 +79,20 @@ type world struct {
 	js     nats.JetStreamContext
 	stream *service.Stream
 
-	mu     sync.Mutex
-	events map[string][]event // by subject
+	mu        sync.Mutex
+	events    map[string][]event // by subject
+	published map[string]time.Time
 }
 
 func initScenario(sc *godog.ScenarioContext) {
-	w := &world{events: map[string][]event{}}
+	w := &world{events: map[string][]event{}, published: map[string]time.Time{}}
 
 	sc.Step(`^there is no JetStream stream "([^"]*)"$`, w.noStream)
 	sc.Step(`^a JetStream stream "([^"]*)" on subjects "([^"]*)"$`, w.addStream)
 	sc.Step(`^a durable consumer "([^"]*)" on "([^"]*)" with max_ack_pending (\d+)$`, w.addConsumer)
-	sc.Step(`^the example pipeline is running$`, func() error { return w.runPipeline(nil) })
-	sc.Step(`^the example pipeline is running with:$`, w.runPipeline)
+	sc.Step(`^the example pipeline is running$`, func() error { return w.runPipeline(examplePipeline, nil) })
+	sc.Step(`^the example pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(examplePipeline, t) })
+	sc.Step(`^the reject pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(rejectPipeline, t) })
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)"$`, w.publish)
 	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
 	sc.Step(`^the consumer "([^"]*)" on "([^"]*)" has max_ack_pending (\d+)$`, w.consumerHasMaxAckPending)
@@ -100,6 +103,7 @@ func initScenario(sc *godog.ScenarioContext) {
 		return w.arrives("dead.demo", body, n)
 	})
 	sc.Step(`^"([^"]*)" is retried after ([\d, ]+) seconds$`, w.retriedAfter)
+	sc.Step(`^"([^"]*)" reaches "([^"]*)" after (\d+) retries, (\d+) seconds after it was published$`, w.reachesAfter)
 
 	sc.After(func(ctx context.Context, _ *godog.Scenario, err error) (context.Context, error) {
 		if w.stream != nil {
@@ -125,7 +129,7 @@ func (w *world) noStream(name string) error {
 	if w.js, err = w.nc.JetStream(); err != nil {
 		return err
 	}
-	for _, subj := range []string{"done.demo", "dead.demo", "demo.retry"} {
+	for _, subj := range []string{"done.demo", "dead.demo", "demo.retry", "done.reject", "dead.reject"} {
 		if _, err = w.nc.Subscribe(subj, w.record); err != nil {
 			return err
 		}
@@ -172,9 +176,9 @@ func (w *world) addConsumer(name, stream string, maxAckPending int) error {
 	return err
 }
 
-// runPipeline runs pipeline.yaml in-process, with testEnv overridden by the
-// step's table.
-func (w *world) runPipeline(table *godog.Table) error {
+// runPipeline runs a config in-process, with testEnv overridden by the step's
+// table.
+func (w *world) runPipeline(path string, table *godog.Table) error {
 	env := map[string]string{"NATS_URL": natsURL}
 	for k, v := range testEnv {
 		env[k] = v
@@ -190,7 +194,7 @@ func (w *world) runPipeline(table *godog.Table) error {
 		}
 	}
 
-	conf, err := os.ReadFile(examplePipeline)
+	conf, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -209,6 +213,9 @@ func (w *world) runPipeline(table *godog.Table) error {
 }
 
 func (w *world) publish(body, subject string) error {
+	w.mu.Lock()
+	w.published[body] = time.Now()
+	w.mu.Unlock()
 	// The stream may not exist until the input has connected.
 	return eventually(func() error {
 		_, err := w.js.Publish(subject, []byte(body))
@@ -253,6 +260,22 @@ func (w *world) arrives(subject, body string, retries int) error {
 		}
 		return nil
 	})
+}
+
+// reachesAfter checks the total backoff: the reject pipeline republishes
+// nothing, so only the arrival time shows the delays the input NAKed with.
+func (w *world) reachesAfter(body, subject string, retries, seconds int) error {
+	if err := w.arrives(subject, body, retries); err != nil {
+		return err
+	}
+	arrived := w.eventsOf(subject, body)[0].at
+	w.mu.Lock()
+	took := arrived.Sub(w.published[body])
+	w.mu.Unlock()
+	if want := time.Duration(seconds) * time.Second; took < want || took > want+2*time.Second {
+		return fmt.Errorf("%q reached %s %s after it was published, want about %s", body, subject, took.Round(time.Millisecond), want)
+	}
+	return nil
 }
 
 // retriedAfter checks each retry's nak_delay_until is the expected delay

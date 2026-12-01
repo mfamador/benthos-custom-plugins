@@ -1,4 +1,4 @@
-# Publishes "order N" to demo.in every PRODUCE_INTERVAL (default 2s), so the
+# Publishes "order N" to PRODUCE_SUBJECT (default demo.in) every PRODUCE_INTERVAL (default 2s), so the
 # pipeline has something to retry. Run it next to config/pipeline.yaml.
 
 input:
@@ -9,7 +9,7 @@ input:
 output:
   nats_jetstream:
     urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
-    subject: demo.in
+    subject: ${PRODUCE_SUBJECT:demo.in}
   processors:
     - log:
         level: INFO

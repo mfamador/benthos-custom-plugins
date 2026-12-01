@@ -7,6 +7,7 @@
 #   RETRY_INTERVAL      first delay in seconds     (default 5)
 #   MAX_RETRY_INTERVAL  cap in seconds             (default 60)
 #   MAX_RETRIES         then dead letter           (default 5)
+#   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 30)
 
 input:
   nats_jetstream_nak_delay:
@@ -61,6 +62,7 @@ output_resources:
       headers:
         num_retries: ${! @num_retries }
         nak_delay_until: ${! @nak_delay_until }
+        redrives: ${! @redrives.or(0) }
     processors:
       - mapping: |
           let n = @num_retries + 1
@@ -83,6 +85,9 @@ output_resources:
       subject: dead.demo
       headers:
         num_retries: ${! @num_retries }
+        redrives: ${! @redrives.or(0) }
+        # config/dlq.yaml holds it until then, with the same input.
+        nak_delay_until: ${! (timestamp_unix() + env("REDRIVE_AFTER").number().or(30)).int64() }
     processors:
       - log:
           level: ERROR
@@ -94,6 +99,7 @@ output_resources:
       subject: done.demo
       headers:
         num_retries: ${! @num_retries }
+        redrives: ${! @redrives.or(0) }
     processors:
       - log:
           level: INFO

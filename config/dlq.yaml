@@ -1,0 +1,51 @@
+# Redrives dead letters: each one is held until its nak_delay_until
+# (REDRIVE_AFTER after it was dead lettered), then republished to its pipeline's input
+# without num_retries, for a fresh round of retries. After MAX_REDRIVES it's
+# parked: acked here, but kept in the DEAD stream.
+#
+#   MAX_REDRIVES  redrives before parking  (default 1)
+
+input:
+  nats_jetstream_nak_delay:
+    urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+    subject: dead.>
+    stream: DEAD
+    durable: dlq
+    create_if_not_exists: true
+    nak_delay: 5s
+
+pipeline:
+  processors:
+    - mapping: |
+        meta redrives = @redrives.number().or(0)
+        meta time_to_redrive = @nak_delay_until.number().or(0) - timestamp_unix()
+
+output:
+  switch:
+    cases:
+      - check: '@redrives >= env("MAX_REDRIVES").number().or(1)'
+        output:
+          drop: {}
+          processors:
+            - log:
+                level: ERROR
+                message: 'parked "${! content() }" after ${! @redrives } redrives'
+      - check: '@time_to_redrive > 0'
+        output:
+          reject: "redrive in ${! @time_to_redrive }s"
+      - output:
+          nats_jetstream:
+            urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+            subject: ${! @nats_subject.trim_prefix("dead.") }.in # dead.demo → demo.in, dead.reject → reject.in
+            headers:
+              redrives: ${! @redrives + 1 }
+          processors:
+            - log:
+                level: WARN
+                message: 'redriving "${! content() }", redrive ${! @redrives + 1 }'
+
+http:
+  enabled: false
+
+logger:
+  level: ${LOG_LEVEL:INFO}

@@ -1,0 +1,28 @@
+# Shows the messages that made it to the end (done.demo), then drops them.
+# Durable, so nothing is missed while it's down, and a queue group, so
+# instances share the messages.
+
+input:
+  nats_jetstream_nak_delay:
+    urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
+    subject: done.>
+    stream: DONE
+    durable: done
+    queue: done
+    create_if_not_exists: true
+    max_age: 24h
+
+pipeline:
+  processors:
+    - log:
+        level: INFO
+        message: 'completed "${! content() }" after ${! @num_retries } retries, ${! @redrives.or(0) } redrives'
+
+output:
+  drop: {}
+
+http:
+  enabled: false
+
+logger:
+  level: INFO

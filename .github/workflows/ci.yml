@@ -32,7 +32,7 @@ jobs:
       - name: build
         run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/benthos ./cmd/benthos
       - name: lint example pipeline
-        run: ./bin/benthos lint config/pipeline.yaml config/producer.yaml
+        run: ./bin/benthos lint config/*.yaml
       - uses: actions/upload-artifact@v4
         with:
           name: benthos-linux-amd64
