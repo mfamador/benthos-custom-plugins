@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/redpanda-data/benthos/v4/public/bloblang"
+	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
@@ -50,6 +52,12 @@ func TestConfig(t *testing.T) {
 		{name: "missing subject", yaml: base, wantErr: true},
 		{name: "bind without durable", yaml: base + "bind: true\nstream: S\n", wantErr: true},
 		{name: "create without stream", yaml: base + "subject: a\ncreate_if_not_exists: true\n", wantErr: true},
+		{name: "bloblang backoff", yaml: base + "subject: a\nnak_backoff_bloblang: 'root = 5'\n", check: func(t *testing.T, r *reader) {
+			if r.nakExpr == nil {
+				t.Error("nak_backoff_bloblang not parsed")
+			}
+		}},
+		{name: "bad bloblang", yaml: base + "subject: a\nnak_backoff_bloblang: 'root = ('\n", wantErr: true},
 		{name: "bad backoff", yaml: base + "subject: a\nnak_backoff: fibonacci\n", wantErr: true},
 		{name: "bad deliver", yaml: base + "subject: a\ndeliver: nope\n", wantErr: true},
 	}
@@ -86,7 +94,7 @@ func TestNakDelayFor(t *testing.T) {
 			if tt.header != "" {
 				h.Set("nak_delay_until", tt.header)
 			}
-			got := r.nakDelayFor(h, 1)
+			got := r.nakDelayFor(h, 1, nil)
 			if got < tt.min || got > tt.max {
 				t.Errorf("got %s, want between %s and %s", got, tt.min, tt.max)
 			}
@@ -125,9 +133,54 @@ func TestBackoff(t *testing.T) {
 
 func TestNakDelayForUsesBackoff(t *testing.T) {
 	r := &reader{log: service.MockResources().Logger(), nakDelay: time.Second, nakBackoff: "exponential", nakHeader: "nak_delay_until"}
-	if got := r.nakDelayFor(nats.Header{}, 3); got != 4*time.Second {
+	if got := r.nakDelayFor(nats.Header{}, 3, nil); got != 4*time.Second {
 		t.Errorf("got %s, want 4s", got)
 	}
+}
+
+func TestNakDelayForBloblang(t *testing.T) {
+	unix := func(d time.Duration) string { return strconv.FormatInt(time.Now().Add(d).Unix(), 10) }
+	tests := []struct {
+		name   string
+		expr   string
+		header string
+		max    time.Duration
+		want   time.Duration
+	}{
+		{name: "seconds from the delivery count", expr: `root = 5 * 2.pow(@nats_num_delivered.number() - 1)`, want: 20 * time.Second},
+		{name: "duration string", expr: `root = "1m30s"`, want: 90 * time.Second},
+		{name: "fractional seconds", expr: `root = 0.5`, want: 500 * time.Millisecond},
+		{name: "capped by nak_delay_max", expr: `root = 600`, max: time.Minute, want: time.Minute},
+		{name: "an error falls back to nak_backoff", expr: `root = @missing.number()`, want: 5 * time.Second},
+		{name: "a bad result falls back to nak_backoff", expr: `root = "soon"`, want: 5 * time.Second},
+		{name: "a deleted message falls back to nak_backoff", expr: `root = deleted()`, want: 5 * time.Second},
+		{name: "huge values don't overflow", expr: `root = 1000000000000`, want: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exe, err := bloblang.Parse(tt.expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &reader{log: service.MockResources().Logger(), nakDelay: 5 * time.Second, nakBackoff: "constant",
+				nakDelayMax: tt.max, nakExpr: exe, nakHeader: "nak_delay_until"}
+			msg := service.NewMessage([]byte("order 1"))
+			msg.MetaSet("nats_num_delivered", "3")
+			if got := r.nakDelayFor(nats.Header{}, 3, msg); got != tt.want {
+				t.Errorf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("a future header still wins", func(t *testing.T) {
+		exe, _ := bloblang.Parse(`root = 1`)
+		r := &reader{log: service.MockResources().Logger(), nakExpr: exe, nakHeader: "nak_delay_until"}
+		h := nats.Header{}
+		h.Set("nak_delay_until", unix(time.Hour))
+		if got := r.nakDelayFor(h, 1, service.NewMessage(nil)); got < 59*time.Minute {
+			t.Errorf("got %s, want about an hour", got)
+		}
+	})
 }
 
 type fakeConsumers struct {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
@@ -26,7 +27,8 @@ On top of the upstream ` + "`nats_jetstream`" + ` input this one:
 - Delays a failed message until the unix time in the ` + "`nak_delay_until_header`" + ` header, so the
   pipeline decides the backoff (see config/pipeline.yaml).
 - NAKs other failed messages after ` + "`nak_delay`" + `, growing with each delivery when
-  ` + "`nak_backoff`" + ` is ` + "`linear`" + ` or ` + "`exponential`" + ` (see config/pipeline-reject.yaml).
+  ` + "`nak_backoff`" + ` is ` + "`linear`" + ` or ` + "`exponential`" + ` (see config/pipeline-reject.yaml), or after the
+  delay a ` + "`nak_backoff_bloblang`" + ` expression returns.
 - Creates the stream when it doesn't exist (` + "`create_if_not_exists`" + `).
 - Updates an existing durable consumer whose ` + "`max_ack_pending`" + ` or ` + "`ack_wait`" + ` changed.
 
@@ -106,6 +108,13 @@ All message headers are added as metadata too.`).
 		}).
 			Description("How `nak_delay` grows with JetStream's delivery count of the message.").
 			Default("constant")).
+		Field(service.NewBloblangField("nak_backoff_bloblang").
+			Description("Bloblang that returns the delay for a failed message, in seconds or as a duration string. " +
+				"It sees the message and its metadata, `nats_num_delivered` included, and replaces `nak_backoff`. " +
+				"An error falls back to `nak_backoff`.").
+			Optional().
+			Example(`root = 5 * 2.pow(@nats_num_delivered.number() - 1)`).
+			Example(`root = if @priority == "high" { "1s" } else { "30s" }`)).
 		Field(service.NewDurationField("nak_delay_max").
 			Description("Cap of the `nak_backoff` delay. `0s` is no cap.").
 			Default("0s").
@@ -147,6 +156,7 @@ type reader struct {
 
 	nakDelay    time.Duration
 	nakBackoff  string
+	nakExpr     *bloblang.Executor
 	nakDelayMax time.Duration
 	nakHeader   string
 
@@ -242,6 +252,11 @@ func newReader(conf *service.ParsedConfig, mgr *service.Resources) (*reader, err
 	}
 	if r.nakBackoff != "constant" && r.nakBackoff != "linear" && r.nakBackoff != "exponential" {
 		return nil, fmt.Errorf("nak_backoff %q not recognised", r.nakBackoff)
+	}
+	if conf.Contains("nak_backoff_bloblang") {
+		if r.nakExpr, err = conf.FieldBloblang("nak_backoff_bloblang"); err != nil {
+			return nil, err
+		}
 	}
 	if r.nakDelayMax, err = conf.FieldDuration("nak_delay_max"); err != nil {
 		return nil, err
@@ -442,12 +457,17 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 		}
 	}
 
+	// The expression sees the message as the input made it, whatever processors do.
+	var orig *service.Message
+	if r.nakExpr != nil {
+		orig = msg.Copy()
+	}
 	return msg, func(_ context.Context, res error) error {
 		if res == nil {
 			r.log.Debugf("ack %s %q", m.Subject, m.Data)
 			return m.Ack()
 		}
-		if d := r.nakDelayFor(m.Header, delivered); d > 0 {
+		if d := r.nakDelayFor(m.Header, delivered, orig); d > 0 {
 			r.log.Debugf("nak %s %q, redelivery in %s: %v", m.Subject, m.Data, d.Round(time.Millisecond), res)
 			return m.NakWithDelay(d)
 		}
@@ -456,9 +476,10 @@ func (r *reader) convert(m *nats.Msg) (*service.Message, service.AckFunc, error)
 	}, nil
 }
 
-// nakDelayFor falls back to the nak_backoff delay when the header is missing,
-// invalid or in the past: a non-positive delay makes NATS redeliver straight away.
-func (r *reader) nakDelayFor(h nats.Header, delivered uint64) time.Duration {
+// nakDelayFor falls back to nak_backoff_bloblang, then nak_backoff, when the
+// header is missing, invalid or in the past: a non-positive delay makes NATS
+// redeliver straight away.
+func (r *reader) nakDelayFor(h nats.Header, delivered uint64, msg *service.Message) time.Duration {
 	if v := h.Get(r.nakHeader); v != "" {
 		until, err := strconv.ParseInt(v, 10, 64)
 		if err == nil {
@@ -469,7 +490,50 @@ func (r *reader) nakDelayFor(h nats.Header, delivered uint64) time.Duration {
 			r.log.Warnf("ignoring invalid %s header %q", r.nakHeader, v)
 		}
 	}
+	if r.nakExpr != nil && msg != nil {
+		d, err := r.exprDelay(msg)
+		if err == nil {
+			return r.capped(d)
+		}
+		r.log.Warnf("nak_backoff_bloblang failed, using nak_backoff: %v", err)
+	}
 	return r.backoff(delivered)
+}
+
+func (r *reader) exprDelay(msg *service.Message) (time.Duration, error) {
+	res, err := msg.BloblangQuery(r.nakExpr)
+	if err != nil {
+		return 0, err
+	}
+	if res == nil {
+		return 0, errors.New("the mapping deleted the message")
+	}
+	b, err := res.AsBytes()
+	if err != nil {
+		return 0, err
+	}
+	v := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	secs, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		if d, derr := time.ParseDuration(v); derr == nil {
+			return d, nil
+		}
+		return 0, fmt.Errorf("want seconds or a duration string, got %q", v)
+	}
+	if math.IsNaN(secs) {
+		return 0, errors.New("got NaN")
+	}
+	if secs >= math.MaxInt64/float64(time.Second) {
+		return math.MaxInt64, nil
+	}
+	return time.Duration(secs * float64(time.Second)), nil
+}
+
+func (r *reader) capped(d time.Duration) time.Duration {
+	if r.nakDelayMax > 0 && d > r.nakDelayMax {
+		return r.nakDelayMax
+	}
+	return d
 }
 
 // backoff is the delay after the given delivery (1 for the first one).
@@ -494,10 +558,7 @@ func (r *reader) backoff(delivered uint64) time.Duration {
 			d *= 2
 		}
 	}
-	if r.nakDelayMax > 0 && d > r.nakDelayMax {
-		d = r.nakDelayMax
-	}
-	return d
+	return r.capped(d)
 }
 
 func (r *reader) Close(_ context.Context) error {

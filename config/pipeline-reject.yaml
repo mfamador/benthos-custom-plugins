@@ -19,6 +19,8 @@ input:
     nak_delay: ${RETRY_INTERVAL:5}s
     nak_backoff: ${RETRY_BACKOFF:exponential}
     nak_delay_max: ${MAX_RETRY_INTERVAL:60}s
+    # Or any shape, in Bloblang: seconds or a duration string. It replaces nak_backoff.
+    # nak_backoff_bloblang: root = [5 * 2.pow(@nats_num_delivered.number() - 1), 60].min()
 
 pipeline:
   processors:

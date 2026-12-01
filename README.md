@@ -8,6 +8,7 @@ A custom [Redpanda Connect](https://github.com/redpanda-data/connect) / Benthos 
 
 - **NAK until a header's timestamp.** A failed message that carries a future `nak_delay_until` unix time is NAKed with a delay up to that time. Otherwise the input falls back to `nak_delay`.
 - **Backoff from the delivery count.** With `nak_backoff: linear` or `exponential`, that `nak_delay` grows with JetStream's delivery count, up to `nak_delay_max`. A pipeline only has to reject.
+- **Backoff in Bloblang.** `nak_backoff_bloblang` returns the delay for any shape: it sees the message, its headers and `nats_num_delivered`.
 - **Stream auto-create, with limits.** The stream is created on start if it doesn't exist, with `max_bytes`, `max_age`, `storage_type` and `num_replicas`. Upstream's `create_stream` (since 4.84) sets only the name and subjects, so its streams have no size or age limit.
 - **Consumer auto-update.** An existing durable consumer whose `max_ack_pending` or `ack_wait` changed is updated on start. Without this, subscribing would fail.
 - **Tracing** with `extract_tracing_map`.
@@ -63,9 +64,18 @@ input:
     nak_delay_max: 60s
 ```
 
+Or any shape, in Bloblang. The expression sees the message and its metadata, so the delay can depend on a header too:
+
+```yaml
+    nak_backoff_bloblang: |
+      root = if @priority == "high" { 1 } else { [5 * 2.pow(@nats_num_delivered.number() - 1), 60].min() }
+```
+
+The order is: a future `nak_delay_until` header, then `nak_backoff_bloblang`, then `nak_backoff`. `nak_delay_max` caps the last two.
+
 | | `pipeline.yaml` | `pipeline-reject.yaml` |
 |---|---|---|
-| Backoff | Bloblang: any shape, changed live with `-w` | Input config: `constant`, `linear` or `exponential` |
+| Backoff | Bloblang in the pipeline: any shape, changed live with `-w` | Input config: `constant`, `linear`, `exponential`, or Bloblang in `nak_backoff_bloblang` |
 | Retry count | `num_retries` header the pipeline owns | JetStream's delivery count |
 | Per retry | Republish to `demo.retry` and ack | NAK with a delay |
 | Counts as a retry | Only a failure | Also a redelivery after `ack_wait` or a crash |
@@ -93,6 +103,7 @@ It reads `reject.>` into the `REJECT` stream, with the same env vars, and dead l
 | `nak_delay_until_header` | `nak_delay_until` | Header holding a unix timestamp (seconds) until which a failed message is held |
 | `nak_delay` | `0s` | Delay used when that header is missing, invalid or in the past |
 | `nak_backoff` | `constant` | How `nak_delay` grows with the delivery count: `constant`, `linear` (× n) or `exponential` (× 2^(n-1)) |
+| `nak_backoff_bloblang` | | Bloblang that returns the delay, in seconds or as a duration string (`"90s"`). It sees the message and its metadata, replaces `nak_backoff`, and falls back to it on an error |
 | `nak_delay_max` | `0s` | Cap of that delay (`0s` is no cap) |
 | `extract_tracing_map` | | Bloblang mapping that extracts a tracing span from the message |
 
@@ -208,6 +219,10 @@ go test -tags integration -v ./test/ -run 'TestFeatures/Linear'
 2. In `init()`, call `service.MustRegisterInput` with a constructor.
 3. Implement `Connect`, `Read` and `Close`. `Read` returns the message and an `AckFunc`, and the `AckFunc` is where the delayed NAK happens.
 4. Blank-import the package in [`cmd/benthos/main.go`](cmd/benthos/main.go), then call `service.RunCLI`.
+
+## Talk
+
+[`assets/plug-in-back-off.pptx`](assets/plug-in-back-off.pptx) is the deck for *Plug in, back off: extending Redpanda Connect with Go* (BragaGo, 17 December 2026). The demo at the end runs the configs above.
 
 ## License
 
