@@ -129,7 +129,7 @@ func (w *world) noStream(name string) error {
 	if w.js, err = w.nc.JetStream(); err != nil {
 		return err
 	}
-	for _, subj := range []string{"done.demo", "dead.demo", "demo.retry", "done.reject", "dead.reject"} {
+	for _, subj := range []string{"done.demo", "dead.demo", "demo.retry"} {
 		if _, err = w.nc.Subscribe(subj, w.record); err != nil {
 			return err
 		}

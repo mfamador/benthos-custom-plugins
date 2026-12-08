@@ -4,28 +4,28 @@ Feature: Retries with backoff in the input, from JetStream's delivery count
   republishes nothing, so the arrival time shows the backoff.
 
   Background:
-    Given there is no JetStream stream "REJECT"
+    Given there is no JetStream stream "DEMO"
 
   Scenario: Exponential backoff
     Given the reject pipeline is running with:
       | RETRY_BACKOFF | exponential |
-    When I publish "flaky" to "reject.in"
-    Then "flaky" reaches "done.reject" after 3 retries, 7 seconds after it was published
+    When I publish "flaky" to "demo.in"
+    Then "flaky" reaches "done.demo" after 3 retries, 7 seconds after it was published
 
   Scenario: Linear backoff
     Given the reject pipeline is running with:
       | RETRY_BACKOFF | linear |
-    When I publish "flaky" to "reject.in"
-    Then "flaky" reaches "done.reject" after 3 retries, 6 seconds after it was published
+    When I publish "flaky" to "demo.in"
+    Then "flaky" reaches "done.demo" after 3 retries, 6 seconds after it was published
 
   Scenario: The backoff is capped
     Given the reject pipeline is running with:
       | MAX_RETRY_INTERVAL | 2 |
-    When I publish "flaky" to "reject.in"
-    Then "flaky" reaches "done.reject" after 3 retries, 5 seconds after it was published
+    When I publish "flaky" to "demo.in"
+    Then "flaky" reaches "done.demo" after 3 retries, 5 seconds after it was published
 
   Scenario: Dead letter after the last retry
     Given the reject pipeline is running with:
       | RETRY_BACKOFF | exponential |
-    When I publish "please fail" to "reject.in"
-    Then "please fail" reaches "dead.reject" after 3 retries, 7 seconds after it was published
+    When I publish "please fail" to "demo.in"
+    Then "please fail" reaches "dead.demo" after 3 retries, 7 seconds after it was published

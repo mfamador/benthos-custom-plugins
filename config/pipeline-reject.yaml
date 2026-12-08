@@ -12,9 +12,9 @@
 input:
   nats_jetstream_nak_delay:
     urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
-    subject: reject.>
-    stream: REJECT
-    durable: reject
+    subject: demo.>
+    stream: DEMO
+    durable: demo
     create_if_not_exists: true
     nak_delay: ${RETRY_INTERVAL:5}s
     nak_backoff: ${RETRY_BACKOFF:exponential}
@@ -57,7 +57,7 @@ output_resources:
   - label: dead_letter
     nats:
       urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
-      subject: dead.reject
+      subject: dead.demo
       headers:
         num_retries: ${! @num_retries }
         redrives: ${! @redrives.or(0) }
@@ -71,7 +71,7 @@ output_resources:
   - label: done
     nats:
       urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
-      subject: done.reject
+      subject: done.demo
       headers:
         num_retries: ${! @num_retries }
         redrives: ${! @redrives.or(0) }

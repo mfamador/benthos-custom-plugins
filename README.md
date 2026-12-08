@@ -80,7 +80,7 @@ The order is: a future `nak_delay_until` header, then `nak_backoff_bloblang`, th
 | Per retry | Republish to `demo.retry` and ack | NAK with a delay |
 | Counts as a retry | Only a failure | Also a redelivery after `ack_wait` or a crash |
 
-It reads `reject.>` into the `REJECT` stream, with the same env vars, and dead letters to `dead.reject` and completes to `done.reject`, so `dlq.yaml` and `done.yaml` serve both pipelines.
+It reads the same `demo.>` subjects, stream and durable as `pipeline.yaml`, with the same env vars, and dead letters to `dead.demo` and completes to `done.demo`. So the producer, `dlq.yaml` and `done.yaml` serve both pipelines. Run one of the two at a time.
 
 ## Configuration
 
@@ -117,8 +117,7 @@ go build -o bin/benthos ./cmd/benthos
 
 ./bin/benthos run -w config/pipeline.yaml   # -w reloads it when the file changes
 # or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline.yaml
-# or, with only the input: ./bin/benthos run config/pipeline-reject.yaml
-#   and the producer with PRODUCE_SUBJECT=reject.in
+# or, with only the input (same stream, same producer): ./bin/benthos run config/pipeline-reject.yaml
 ```
 
 In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `order 1`, `order 2`, … every 2s (`PRODUCE_INTERVAL`):
@@ -197,8 +196,8 @@ go test -tags integration -v ./test/        # integration tests, needs Docker
 | Linear backoff | Retries scheduled 1s, 2s, 3s apart, then dead lettered after 3 |
 | Cap | With `MAX_RETRY_INTERVAL=2`: 1s, 2s, 2s |
 | Flaky message | `flaky` reaches `done.demo` after 3 retries |
-| Reject: exponential, linear, cap | `flaky` reaches `done.reject` after 3 retries, 7s, 6s or 5s after it was published |
-| Reject: dead letter | `please fail` reaches `dead.reject` after 3 retries, 7s after it was published |
+| Reject: exponential, linear, cap | `flaky` reaches `done.demo` after 3 retries, 7s, 6s or 5s after it was published |
+| Reject: dead letter | `please fail` reaches `dead.demo` after 3 retries, 7s after it was published |
 
 To run one scenario:
 
