@@ -42,7 +42,7 @@ The backoff is a Bloblang mapping, so linear, exponential or anything else is a 
 | Env | Default | |
 |---|---|---|
 | `RETRY_BACKOFF` | `exponential` | `exponential` is `RETRY_INTERVAL × 2^(n-1)`; `linear` is `RETRY_INTERVAL × n` |
-| `RETRY_INTERVAL` | `1` | First delay, in seconds |
+| `RETRY_INTERVAL` | `2` | First delay, in seconds |
 | `MAX_RETRY_INTERVAL` | `60` | Cap, in seconds |
 | `MAX_RETRIES` | `3` | Retries before the dead letter |
 | `REDRIVE_AFTER` | `15` | Seconds a dead letter waits before [`config/dlq.yaml`](config/dlq.yaml) redrives it |
@@ -59,8 +59,8 @@ This works for any source, Kafka included, because the retry lives in NATS rathe
 ```yaml
 input:
   nats_jetstream_nak_delay:
-    nak_delay: 1s
-    nak_backoff: exponential   # 1s, 2s, 4s, …
+    nak_delay: 2s
+    nak_backoff: exponential   # 2s, 4s, 8s, …
     nak_delay_max: 60s
 ```
 
@@ -129,14 +129,14 @@ In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `
 Each order succeeds 30% of the time (`SUCCESS_RATE`), so the pipeline log shows retries getting slower, then a success or the dead letter:
 
 ```text
-WARN  retry 1 of "order 3" in 1s: simulated failure
-WARN  retry 2 of "order 3" in 2s: simulated failure
+WARN  retry 1 of "order 3" in 2s: simulated failure
+WARN  retry 2 of "order 3" in 4s: simulated failure
 INFO  processed "order 3" after 2 retries
 ...
 ERROR giving up on "order 7" after 3 retries: simulated failure
 ```
 
-With the defaults, a message is dead lettered after 1 + 2 + 4 = 7s, and about 1 order in 4 gets there (0.7⁴), so the first one shows up within seconds.
+With the defaults, a message is dead lettered after 2 + 4 + 8 = 14s, and about 1 order in 4 gets there (0.7⁴), so the first one shows up in about half a minute.
 
 With `-w`, an edit to `config/pipeline.yaml` (say, the `.or(0.3)` default of `SUCCESS_RATE`, or the backoff mapping) is applied without a restart. Env vars are read at start, so change the defaults in the file instead.
 
@@ -175,7 +175,7 @@ nats sub '*.demo'               # watch done.demo and dead.demo
 nats stream view DEAD            # every dead letter so far, with the DEAD stream
 nats stream get DEAD --last-for dead.demo   # the latest one
 nats pub demo.in flaky          # fails 3 times, then processed after 3 retries
-nats pub demo.in 'please fail'  # retried after 1s, 2s, 4s, then dead lettered
+nats pub demo.in 'please fail'  # retried after 2s, 4s, 8s, then dead lettered
 ```
 
 ## Tests

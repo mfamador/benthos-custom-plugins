@@ -4,7 +4,7 @@
 # backoff, so it can be linear or exponential.
 #
 #   RETRY_BACKOFF       exponential | linear      (default exponential)
-#   RETRY_INTERVAL      first delay in seconds     (default 1)
+#   RETRY_INTERVAL      first delay in seconds     (default 2)
 #   MAX_RETRY_INTERVAL  cap in seconds             (default 60)
 #   MAX_RETRIES         then dead letter           (default 3)
 #   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 15)
@@ -66,7 +66,7 @@ output_resources:
     processors:
       - mapping: |
           let n = @num_retries + 1
-          let base = env("RETRY_INTERVAL").number().or(1)
+          let base = env("RETRY_INTERVAL").number().or(2)
           let delay = if env("RETRY_BACKOFF").or("exponential") == "linear" {
             $base * $n
           } else {
