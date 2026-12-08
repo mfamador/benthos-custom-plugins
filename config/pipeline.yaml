@@ -11,7 +11,7 @@ input:
     urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
     subject: demo.>
     stream: DEMO
-    queue: demo
+    durable: demo
     create_stream: true # needs Redpanda Connect 4.84+, no `nats stream add`
 
 pipeline:
