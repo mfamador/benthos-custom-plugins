@@ -1,5 +1,5 @@
 # The same retries with no Go: the stock nats_jetstream input and plain YAML,
-# run with `rpk connect run config/pipeline.yaml` (4.84+). A failed message is
+# run with `redpanda-connect run config/pipeline.yaml` (4.84+). A failed message is
 # rejected and JetStream redelivers it at once (this input can't delay a NAK).
 # The pipeline counts the deliveries and dead letters it after MAX_RETRIES.
 #
