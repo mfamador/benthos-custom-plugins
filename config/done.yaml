@@ -16,7 +16,7 @@ pipeline:
   processors:
     - log:
         level: INFO
-        message: 'completed "${! content() }" after ${! @num_retries } retries, ${! @redrives.or(0) } redrives'
+        message: 'SUCCESS "${! content() }" (${! @status }) after ${! @num_retries } retries, ${! @redrives.or(0) } redrives'
 
 output:
   drop: {}
