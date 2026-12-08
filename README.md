@@ -116,12 +116,13 @@ Every consumer uses `nats_jetstream_nak_delay` with `create_if_not_exists`, so e
 
 ## Retries with no Go
 
-[`config/pipeline.yaml`](config/pipeline.yaml) needs no plugin. It uses the stock `nats_jetstream` input (`create_stream: true` creates the stream) and plain YAML: a failed message is rejected, JetStream redelivers it at once, and the pipeline counts `nats_num_delivered` and dead letters after `MAX_RETRIES`. There is no backoff, because the stock input can't delay a NAK. That's what the custom input adds.
+[`config/pipeline.yaml`](config/pipeline.yaml) needs no plugin. It uses the stock `nats_jetstream` input and plain YAML (the stream has to exist first, `nats stream add`): a failed message is rejected, JetStream redelivers it at once, and the pipeline counts `nats_num_delivered` and dead letters after `MAX_RETRIES`. There is no backoff, because the stock input can't delay a NAK. That's what the custom input adds.
 
-It runs on the stock [Redpanda Connect](https://github.com/redpanda-data/connect) binary (`redpanda-connect`, or `rpk connect`), no build needed:
+It runs on stock Redpanda Connect through `rpk connect` (`brew install redpanda-data/tap/redpanda`), no build needed (the other two pipelines need `./bin/benthos`):
 
 ```sh
-redpanda-connect run -w config/pipeline.yaml   # or: rpk connect run config/pipeline.yaml
+nats stream add DEMO --subjects 'demo.>' --defaults
+rpk connect run -w config/pipeline.yaml
 ```
 
 ## Retries with only the input
@@ -198,8 +199,9 @@ go build -o bin/benthos ./cmd/benthos
 ./bin/benthos run -w config/done.yaml
 ./bin/benthos run -w config/dlq.yaml
 
-# 1. no Go: the stock binary, retries at once
-redpanda-connect run -w config/pipeline.yaml       # or: rpk connect run config/pipeline.yaml
+# 1. no Go: stock rpk connect, retries at once
+nats stream add DEMO --subjects 'demo.>' --defaults   # once
+rpk connect run -w config/pipeline.yaml
 # 2. custom input backs off (the main demo)
 ./bin/benthos run -w config/pipeline-reject.yaml
 #    RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline-reject.yaml
