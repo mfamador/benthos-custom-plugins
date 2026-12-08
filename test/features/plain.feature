@@ -4,7 +4,6 @@ Feature: Retries with no Go, on the stock nats_jetstream input
 
   Background:
     Given there is no JetStream stream "DEMO"
-    And a JetStream stream "DEMO" on subjects "demo.>"
 
   Scenario: Retried until it works
     Given the plain pipeline is running with:
