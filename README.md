@@ -91,20 +91,21 @@ Each message gets these as metadata, plus every header. JetStream's values win o
 
 ## The pipelines
 
-Five configs in [`config/`](config), each its own Benthos process. Two of them (`pipeline-reject.yaml` and `pipeline.yaml`) do the same job two ways, so run one of the two (they share the durable consumer `demo`):
+Six configs in [`config/`](config), each its own Benthos process. Three of them (`pipeline.yaml`, `pipeline-reject.yaml` and `pipeline-backoff.yaml`) do the same job three ways, so run one of the three (they share the durable consumer `demo`):
 
 | Config | Input | Output | Role |
 |---|---|---|---|
 | [`producer.yaml`](config/producer.yaml) | `generate`: `order N` every `PRODUCE_INTERVAL` (2s) | `nats_jetstream` to `demo.in` | Gives the pipeline something to retry |
+| [`pipeline.yaml`](config/pipeline.yaml) | stock `nats_jetstream` on `demo.>`, stream `DEMO`, durable `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | **No Go**: runs on the stock Redpanda Connect binary, retries at once, no backoff |
 | [`pipeline-reject.yaml`](config/pipeline-reject.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | Does the work, and the **input** backs off |
-| [`pipeline.yaml`](config/pipeline.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `nats_jetstream` to `demo.retry`; `reject` until due; `nats` to `dead.demo` and `done.demo` | Does the work, and the **pipeline** owns the schedule |
+| [`pipeline-backoff.yaml`](config/pipeline-backoff.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `nats_jetstream` to `demo.retry`; `reject` until due; `nats` to `dead.demo` and `done.demo` | Does the work, and the **pipeline** owns the schedule |
 | [`dlq.yaml`](config/dlq.yaml) | `nats_jetstream_nak_delay` on `dead.>`, stream `DEAD`, durable `dlq` | `nats_jetstream` back to `demo.in`; `drop` when parked; `reject` until due | Holds dead letters, redrives them, then parks them |
 | [`done.yaml`](config/done.yaml) | `nats_jetstream_nak_delay` on `done.>`, stream `DONE` (24h), durable `done`, queue `done` | `drop` | Logs what reached the end, then drops it |
 
 ```mermaid
 flowchart LR
     prod["producer.yaml"] --> demo[("DEMO<br/>demo.>")]
-    demo --> pipe["pipeline-reject.yaml<br/>or pipeline.yaml"]
+    demo --> pipe["pipeline.yaml<br/>or pipeline-reject.yaml<br/>or pipeline-backoff.yaml"]
     pipe -- ok --> doneS[("DONE<br/>done.>")] --> done["done.yaml"]
     pipe -- retries used up --> deadS[("DEAD<br/>dead.>")] --> dlq["dlq.yaml"]
     dlq -- redrive --> demo
@@ -112,6 +113,16 @@ flowchart LR
 ```
 
 Every consumer uses `nats_jetstream_nak_delay` with `create_if_not_exists`, so each creates its stream on start. The pipelines publish to `dead.demo` and `done.demo` with the plain `nats` output, and a stream only keeps messages published after it exists, so **start `done.yaml` and `dlq.yaml` before the pipeline**, and the producer last.
+
+## Retries with no Go
+
+[`config/pipeline.yaml`](config/pipeline.yaml) needs no plugin. It uses the stock `nats_jetstream` input (`create_stream: true` creates the stream) and plain YAML: a failed message is rejected, JetStream redelivers it at once, and the pipeline counts `nats_num_delivered` and dead letters after `MAX_RETRIES`. There is no backoff, because the stock input can't delay a NAK. That's what the custom input adds.
+
+It runs on the stock [Redpanda Connect](https://github.com/redpanda-data/connect) binary (`redpanda-connect`, or `rpk connect`), no build needed:
+
+```sh
+redpanda-connect run -w config/pipeline.yaml   # or: rpk connect run config/pipeline.yaml
+```
 
 ## Retries with only the input
 
@@ -143,7 +154,7 @@ The retry count is JetStream's, so it survives a restart. The trade-off is that 
 
 ## Retries with your own schedule
 
-[`config/pipeline.yaml`](config/pipeline.yaml) keeps the schedule in the pipeline, the pattern our services use at Anova. A failed message is republished with a `nak_delay_until` header, and the input holds it until then:
+[`config/pipeline-backoff.yaml`](config/pipeline-backoff.yaml) keeps the schedule in the pipeline, the pattern our services use at Anova. A failed message is republished with a `nak_delay_until` header, and the input holds it until then:
 
 ```mermaid
 flowchart LR
@@ -167,7 +178,7 @@ flowchart LR
 
 The backoff is a Bloblang mapping in the pipeline, so linear, exponential or anything else is a config change, and `-w` applies it live. This works for any source, Kafka included, because the retry lives in NATS rather than in the source. The retry count is a header you own, so a redelivery after an ack-wait timeout or a restart doesn't count as a retry.
 
-| | `pipeline-reject.yaml` | `pipeline.yaml` |
+| | `pipeline-reject.yaml` | `pipeline-backoff.yaml` |
 |---|---|---|
 | Backoff | Input config: `constant`, `linear`, `exponential`, or Bloblang in `nak_backoff_bloblang` | Bloblang in the pipeline: any shape, changed live with `-w` |
 | Retry count | JetStream's delivery count | `num_retries` header the pipeline owns |
@@ -182,9 +193,18 @@ Both read the same `demo.>` subjects and stream, and dead letter to `dead.demo` 
 docker run -d --name demo-nats -p 4222:4222 nats:2.12-alpine -js
 go build -o bin/benthos ./cmd/benthos
 
-./bin/benthos run -w config/pipeline-reject.yaml   # -w reloads it when the file changes
-# or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline-reject.yaml
-# or, with the schedule in the pipeline (same stream, same producer): ./bin/benthos run -w config/pipeline.yaml
+# Start the consumers first, then ONE of the three pipelines, then the producer.
+# Each in its own terminal (-w reloads a config when the file changes):
+./bin/benthos run -w config/done.yaml
+./bin/benthos run -w config/dlq.yaml
+
+# 1. no Go: the stock binary, retries at once
+redpanda-connect run -w config/pipeline.yaml       # or: rpk connect run config/pipeline.yaml
+# 2. custom input backs off (the main demo)
+./bin/benthos run -w config/pipeline-reject.yaml
+#    RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline-reject.yaml
+# 3. the pipeline owns the schedule
+./bin/benthos run -w config/pipeline-backoff.yaml
 ```
 
 In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `order 1`, `order 2`, … every 2s (`PRODUCE_INTERVAL`):
@@ -267,7 +287,7 @@ go test ./...                               # unit tests
 go test -tags integration -v ./test/        # integration tests, needs Docker
 ```
 
-[godog](https://github.com/cucumber/godog) runs [`test/features/retries.feature`](test/features/retries.feature) against the real [`config/pipeline.yaml`](config/pipeline.yaml), and [`test/features/reject.feature`](test/features/reject.feature) against [`config/pipeline-reject.yaml`](config/pipeline-reject.yaml). The scenarios set short env values, such as `RETRY_INTERVAL=1` and `MAX_RETRIES=3`, and `SUCCESS_RATE=1` so only `fail` and `flaky` fail. [testcontainers](https://golang.testcontainers.org/modules/nats/) starts NATS, and the test watches the `done.*`, `dead.*` and `demo.retry` subjects.
+[godog](https://github.com/cucumber/godog) runs [`test/features/retries.feature`](test/features/retries.feature) against the real [`config/pipeline-backoff.yaml`](config/pipeline-backoff.yaml), [`test/features/plain.feature`](test/features/plain.feature) against [`config/pipeline.yaml`](config/pipeline.yaml), and [`test/features/reject.feature`](test/features/reject.feature) against [`config/pipeline-reject.yaml`](config/pipeline-reject.yaml). The scenarios set short env values, such as `RETRY_INTERVAL=1` and `MAX_RETRIES=3`, and `SUCCESS_RATE=1` so only `fail` and `flaky` fail. [testcontainers](https://golang.testcontainers.org/modules/nats/) starts NATS, and the test watches the `done.*`, `dead.*` and `demo.retry` subjects.
 
 | Scenario | Checks |
 |---|---|
