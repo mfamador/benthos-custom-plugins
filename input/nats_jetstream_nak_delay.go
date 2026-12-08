@@ -42,7 +42,7 @@ func configSpec() *service.ConfigSpec {
 On top of the upstream ` + "`nats_jetstream`" + ` input this one:
 
 - Delays a failed message until the unix time in the ` + "`nak_delay_until_header`" + ` header, so the
-  pipeline decides the backoff (see config/pipeline.yaml).
+  pipeline decides the backoff (see config/pipeline-backoff.yaml).
 - NAKs other failed messages after ` + "`nak_delay`" + `, growing with each delivery when
   ` + "`nak_backoff`" + ` is ` + "`linear`" + ` or ` + "`exponential`" + ` (see config/pipeline-reject.yaml), or after the
   delay a ` + "`nak_backoff_bloblang`" + ` expression returns.

@@ -1,5 +1,5 @@
 # Publishes "order N" to PRODUCE_SUBJECT (default demo.in) every PRODUCE_INTERVAL (default 2s), so the
-# pipeline has something to retry. Run it next to config/pipeline.yaml.
+# pipeline has something to retry. Run it next to config/pipeline-backoff.yaml.
 
 input:
   generate:

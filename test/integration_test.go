@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	examplePipeline = "../config/pipeline.yaml"
+	backoffPipeline = "../config/pipeline-backoff.yaml"
+	plainPipeline   = "../config/pipeline.yaml"
 	rejectPipeline  = "../config/pipeline-reject.yaml"
 	waitTimeout     = 30 * time.Second
 )
 
-// Shorter than pipeline.yaml's defaults so the scenarios run in seconds.
+// Shorter than pipeline-backoff.yaml's defaults so the scenarios run in seconds.
 var testEnv = map[string]string{
 	"RETRY_INTERVAL":     "1",
 	"MAX_RETRY_INTERVAL": "60",
@@ -90,9 +91,10 @@ func initScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^there is no JetStream stream "([^"]*)"$`, w.noStream)
 	sc.Step(`^a JetStream stream "([^"]*)" on subjects "([^"]*)"$`, w.addStream)
 	sc.Step(`^a durable consumer "([^"]*)" on "([^"]*)" with max_ack_pending (\d+)$`, w.addConsumer)
-	sc.Step(`^the example pipeline is running$`, func() error { return w.runPipeline(examplePipeline, nil) })
-	sc.Step(`^the example pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(examplePipeline, t) })
+	sc.Step(`^the backoff pipeline is running$`, func() error { return w.runPipeline(backoffPipeline, nil) })
+	sc.Step(`^the backoff pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(backoffPipeline, t) })
 	sc.Step(`^the reject pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(rejectPipeline, t) })
+	sc.Step(`^the plain pipeline is running with:$`, func(t *godog.Table) error { return w.runPipeline(plainPipeline, t) })
 	sc.Step(`^I publish "([^"]*)" to "([^"]*)"$`, w.publish)
 	sc.Step(`^the stream "([^"]*)" exists on subjects "([^"]*)"$`, w.streamExists)
 	sc.Step(`^the consumer "([^"]*)" on "([^"]*)" has max_ack_pending (\d+)$`, w.consumerHasMaxAckPending)
