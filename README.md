@@ -223,7 +223,7 @@ In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `
 | `MAX_RETRIES` | `3` | Retries before the dead letter |
 | `REDRIVE_AFTER` | `15` | Seconds a dead letter waits before [`config/dlq.yaml`](config/dlq.yaml) redrives it |
 | `MAX_REDRIVES` | `1` | Redrives before a dead letter is parked (`config/dlq.yaml`; `0` never redrives) |
-| `SUCCESS_RATE` | `0.3` | Chance that the simulated work succeeds, for any message other than `fail` and `flaky` |
+| `SUCCESS_RATE` | `0.3` | Chance that the simulated work succeeds, for the producer's `order N` messages. Other messages always succeed, except `fail` and `flaky` |
 | `LOG_LEVEL` | `DEBUG` | `DEBUG` shows each ack and delayed NAK; `INFO` only the retries |
 
 Each order succeeds 30% of the time (`SUCCESS_RATE`), so the pipeline log shows retries getting slower, then a success or the dead letter:
@@ -266,8 +266,8 @@ ERROR parked "order 7" after 1 redrives                              # dlq
 ```
 
 ```text
-INFO  completed "order 4" after 1 retries, 0 redrives
-INFO  completed "order 5" after 2 retries, 1 redrives
+INFO  SUCCESS "order 4" after 1 retries, 0 redrives
+INFO  SUCCESS "order 5" after 2 retries, 1 redrives
 ```
 
 To publish by hand, or watch the results:

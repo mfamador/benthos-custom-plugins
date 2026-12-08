@@ -19,11 +19,11 @@ pipeline:
     - mapping: |
         meta num_retries = @nats_num_delivered.number() - 1
     # The "work": "fail" always fails, "flaky" succeeds on the 3rd retry,
-    # anything else succeeds with probability SUCCESS_RATE.
+    # "order N" (the producer) succeeds with probability SUCCESS_RATE, anything else always succeeds.
     - mapping: |
         let body = content().string()
         let unlucky = random_int(seed: timestamp_unix_nano(), max: 99) >= env("SUCCESS_RATE").number().or(0.3) * 100
-        root = if $body.contains("fail") || ($body.contains("flaky") && @num_retries < 3) || (!$body.contains("flaky") && $unlucky) {
+        root = if $body.contains("fail") || ($body.contains("flaky") && @num_retries < 3) || ($body.has_prefix("order") && $unlucky) {
           throw("simulated failure")
         } else {
           content()
@@ -64,6 +64,7 @@ output_resources:
       urls: ["${NATS_URL:nats://127.0.0.1:4222}"]
       subject: done.demo
       headers:
+        status: success
         num_retries: ${! @num_retries }
         redrives: ${! @redrives.or(0) }
     processors:
