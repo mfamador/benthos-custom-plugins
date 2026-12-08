@@ -116,12 +116,11 @@ Every consumer uses `nats_jetstream_nak_delay` with `create_if_not_exists`, so e
 
 ## Retries with no Go
 
-[`config/pipeline.yaml`](config/pipeline.yaml) needs no plugin. It uses the stock `nats_jetstream` input and plain YAML (the stream has to exist first, `nats stream add`): a failed message is rejected, JetStream redelivers it at once, and the pipeline counts `nats_num_delivered` and dead letters after `MAX_RETRIES`. There is no backoff, because the stock input can't delay a NAK. That's what the custom input adds.
+[`config/pipeline.yaml`](config/pipeline.yaml) needs no plugin. It uses the stock `nats_jetstream` input and plain YAML (`create_stream: true` creates the stream, which needs Redpanda Connect 4.84 or later): a failed message is rejected, JetStream redelivers it at once, and the pipeline counts `nats_num_delivered` and dead letters after `MAX_RETRIES`. There is no backoff, because the stock input can't delay a NAK. That's what the custom input adds.
 
-It runs on stock Redpanda Connect through `rpk connect` (`brew install redpanda-data/tap/redpanda`), no build needed (the other two pipelines need `./bin/benthos`):
+It runs on stock Redpanda Connect through `rpk connect` 4.84 or later (`brew install redpanda-data/tap/redpanda`, then `rpk connect upgrade`), no build needed (the other two pipelines need `./bin/benthos`):
 
 ```sh
-nats stream add DEMO --subjects 'demo.>' --defaults
 rpk connect run -w config/pipeline.yaml
 ```
 
@@ -200,7 +199,6 @@ go build -o bin/benthos ./cmd/benthos
 ./bin/benthos run -w config/dlq.yaml
 
 # 1. no Go: stock rpk connect, retries at once
-nats stream add DEMO --subjects 'demo.>' --defaults   # once
 rpk connect run -w config/pipeline.yaml
 # 2. custom input backs off (the main demo)
 ./bin/benthos run -w config/pipeline-reject.yaml

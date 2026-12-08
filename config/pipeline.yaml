@@ -1,7 +1,7 @@
-# The same retries with no Go at all: the stock nats_jetstream input and
-# plain YAML, run with: rpk connect run config/pipeline.yaml. A failed message is rejected, JetStream redelivers it at once
-# (no backoff, it can't be configured in this input), and the pipeline counts
-# the deliveries and dead letters it after MAX_RETRIES.
+# The same retries with no Go: the stock nats_jetstream input and plain YAML,
+# run with `rpk connect run config/pipeline.yaml` (4.84+). A failed message is
+# rejected and JetStream redelivers it at once (this input can't delay a NAK).
+# The pipeline counts the deliveries and dead letters it after MAX_RETRIES.
 #
 #   MAX_RETRIES   then dead letter                                   (default 3)
 #   REDRIVE_AFTER seconds before config/dlq.yaml redrives a dead letter (default 15)
@@ -12,7 +12,7 @@ input:
     subject: demo.>
     stream: DEMO
     durable: demo
-    # The stream must exist: nats stream add DEMO --subjects 'demo.>' --defaults
+    create_stream: true # needs Redpanda Connect 4.84+, no `nats stream add`
 
 pipeline:
   processors:
