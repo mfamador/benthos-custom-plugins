@@ -91,7 +91,7 @@ Each message gets these as metadata, plus every header. JetStream's values win o
 
 ## The pipelines
 
-Six configs in [`config/`](config), each its own Benthos process. Three of them (`pipeline.yaml`, `pipeline-reject.yaml` and `pipeline-backoff.yaml`) do the same job three ways, so run one of the three (they share the durable consumer `demo`):
+Six configs in [`config/`](config), each its own Benthos process. Three of them (`pipeline.yaml`, `pipeline-reject.yaml` and `pipeline-backoff.yaml`) do the same job three ways, so run one of the three (they share the consumer `demo`):
 
 | Config | Input | Output | Role |
 |---|---|---|---|
