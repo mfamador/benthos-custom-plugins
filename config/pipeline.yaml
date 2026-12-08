@@ -1,5 +1,5 @@
 # The same retries with no Go at all: the stock nats_jetstream input and
-# plain YAML. A failed message is rejected, JetStream redelivers it at once
+# plain YAML, run with: rpk connect run config/pipeline.yaml. A failed message is rejected, JetStream redelivers it at once
 # (no backoff, it can't be configured in this input), and the pipeline counts
 # the deliveries and dead letters it after MAX_RETRIES.
 #
@@ -12,7 +12,7 @@ input:
     subject: demo.>
     stream: DEMO
     durable: demo
-    create_stream: true # no need for `nats stream add`
+    # The stream must exist: nats stream add DEMO --subjects 'demo.>' --defaults
 
 pipeline:
   processors:
