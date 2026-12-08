@@ -91,14 +91,14 @@ Each message gets these as metadata, plus every header. JetStream's values win o
 
 ## The pipelines
 
-Six configs in [`config/`](config), each its own Benthos process. Three of them (`pipeline.yaml`, `pipeline-reject.yaml` and `pipeline-backoff.yaml`) do the same job three ways, so run one of the three (they share the consumer `demo`):
+Six configs in [`config/`](config), each its own Benthos process. Three of them (`pipeline.yaml`, `pipeline-reject.yaml` and `pipeline-backoff.yaml`) do the same job three ways, so run one of the three (they share the consumer `demo`, with a queue group):
 
 | Config | Input | Output | Role |
 |---|---|---|---|
 | [`producer.yaml`](config/producer.yaml) | `generate`: `order N` every `PRODUCE_INTERVAL` (2s) | `nats_jetstream` to `demo.in` | Gives the pipeline something to retry |
-| [`pipeline.yaml`](config/pipeline.yaml) | stock `nats_jetstream` on `demo.>`, stream `DEMO`, durable `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | **No Go**: runs on the stock Redpanda Connect binary, retries at once, no backoff |
-| [`pipeline-reject.yaml`](config/pipeline-reject.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | Does the work, and the **input** backs off |
-| [`pipeline-backoff.yaml`](config/pipeline-backoff.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `nats_jetstream` to `demo.retry`; `reject` until due; `nats` to `dead.demo` and `done.demo` | Does the work, and the **pipeline** owns the schedule |
+| [`pipeline.yaml`](config/pipeline.yaml) | stock `nats_jetstream` on `demo.>`, stream `DEMO`, queue `demo` (the stock input takes no durable with a queue) | `reject` to retry; `nats` to `dead.demo` and `done.demo` | **No Go**: runs on the stock Redpanda Connect binary, retries at once, no backoff |
+| [`pipeline-reject.yaml`](config/pipeline-reject.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable and queue `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | Does the work, and the **input** backs off |
+| [`pipeline-backoff.yaml`](config/pipeline-backoff.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable and queue `demo` | `nats_jetstream` to `demo.retry`; `reject` until due; `nats` to `dead.demo` and `done.demo` | Does the work, and the **pipeline** owns the schedule |
 | [`dlq.yaml`](config/dlq.yaml) | `nats_jetstream_nak_delay` on `dead.>`, stream `DEAD`, durable `dlq` | `nats_jetstream` back to `demo.in`; `drop` when parked; `reject` until due | Holds dead letters, redrives them, then parks them |
 | [`done.yaml`](config/done.yaml) | `nats_jetstream_nak_delay` on `done.>`, stream `DONE` (24h), durable `done`, queue `done` | `drop` | Logs what reached the end, then drops it |
 
@@ -185,7 +185,7 @@ The backoff is a Bloblang mapping in the pipeline, so linear, exponential or any
 | Per retry | NAK with a delay | Republish to `demo.retry` and ack |
 | Counts as a retry | Also a redelivery after `ack_wait` or a crash | Only a failure |
 
-Both read the same `demo.>` subjects and stream, and dead letter to `dead.demo` and complete to `done.demo`, so the producer, `dlq.yaml` and `done.yaml` serve both. Run one of the two at a time.
+All three pipelines read the same `demo.>` subjects and stream, and dead letter to `dead.demo` and complete to `done.demo`, so the producer, `dlq.yaml` and `done.yaml` serve all of them. Run one at a time for the demo. They all use `queue: demo`, so if you start two, each message goes to only one of them, instead of both processing it. A consumer created before the queue group was added has to be removed first: `nats consumer rm DEMO demo -f`.
 
 ## Run the demo
 
