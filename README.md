@@ -6,16 +6,120 @@ A custom [Redpanda Connect](https://github.com/redpanda-data/connect) / Benthos 
 
 `nats_jetstream_nak_delay` is based on the upstream `nats_jetstream` input, which NAKs a failed message with no delay, so it's redelivered straight away. The core `nats` input has a `nak_delay`, but one fixed delay for every message. This input adds:
 
-- **NAK until a header's timestamp.** A failed message that carries a future `nak_delay_until` unix time is NAKed with a delay up to that time. Otherwise the input falls back to `nak_delay`.
-- **Backoff from the delivery count.** With `nak_backoff: linear` or `exponential`, that `nak_delay` grows with JetStream's delivery count, up to `nak_delay_max`. A pipeline only has to reject.
+- **Backoff from the delivery count.** With `nak_backoff: linear` or `exponential`, `nak_delay` grows with JetStream's delivery count, up to `nak_delay_max`. The pipeline only has to reject: no retry state, no republishing.
 - **Backoff in Bloblang.** `nak_backoff_bloblang` returns the delay for any shape: it sees the message, its headers and `nats_num_delivered`.
+- **NAK until a header's timestamp.** A failed message that carries a future `nak_delay_until` unix time is NAKed with a delay up to that time, so a pipeline can also own the schedule.
 - **Stream auto-create, with limits.** The stream is created on start if it doesn't exist, with `max_bytes`, `max_age`, `storage_type` and `num_replicas`. Upstream's `create_stream` (since 4.84) sets only the name and subjects, so its streams have no size or age limit.
 - **Consumer auto-update.** An existing durable consumer whose `max_ack_pending` or `ack_wait` changed is updated on start. Without this, subscribing would fail.
 - **Tracing** with `extract_tracing_map`.
 
-## Retries with backoff
+## The input
 
-The input has no backoff setting: the pipeline decides the backoff. [`config/pipeline.yaml`](config/pipeline.yaml) uses the pattern our services use at Anova:
+The smallest useful config. A failed message waits 2s, 4s, 8s, … up to 60s before JetStream redelivers it:
+
+```yaml
+input:
+  nats_jetstream_nak_delay:
+    urls: ["nats://127.0.0.1:4222"]
+    subject: orders.>
+    stream: ORDERS
+    durable: orders
+    create_if_not_exists: true
+    nak_delay: 2s
+    nak_backoff: exponential
+    nak_delay_max: 60s
+
+output:
+  reject: ${! error() }   # a failed message is NAKed with the delay above
+```
+
+### What it does with a message
+
+- **Success:** the message is acked.
+- **Failure:** the message is NAKed with a delay. With no delay (`0s`) it's a plain NAK, redelivered at once.
+- **Delay, in order:** a future `nak_delay_until` header, then `nak_backoff_bloblang`, then `nak_backoff`. `nak_delay_max` caps the last two. A missing, invalid or past header, or a Bloblang error, falls back to the next one.
+- **`nak_backoff`:** `constant` is `nak_delay`; `linear` is `nak_delay × n`; `exponential` is `nak_delay × 2^(n-1)`, where `n` is the delivery count, so the first failure waits `nak_delay`.
+- **`nak_backoff_bloblang`:** returns seconds (`30`) or a duration string (`"90s"`). It sees the message and its metadata, so the delay can depend on a header:
+
+```yaml
+    nak_backoff_bloblang: |
+      root = if @priority == "high" { 1 } else { [5 * 2.pow(@nats_num_delivered.number() - 1), 60].min() }
+```
+
+### Parameters
+
+Advanced fields are marked with †.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `urls` | `[]string` | | NATS server URLs |
+| `subject` | `string` | | Subject to consume from (wildcards allowed). Optional with `bind` |
+| `stream` | `string` | | Stream to consume from |
+| `durable` | `string` | | Durable consumer name |
+| `queue` | `string` | | Queue group to share a push consumer between instances |
+| `bind` | `bool` | `false` | Bind to an existing consumer (needs `stream` and `durable`). Pull consumers are detected |
+| `deliver` | `enum` | `all` | `all`, `last`, `last_per_subject` or `new`: where a new consumer starts |
+| `ack_wait` | `duration` | `30s` | How long NATS waits for an ack before redelivering |
+| `max_ack_pending` | `int` | `1024` | Unacked messages before NATS pauses delivery |
+| `create_if_not_exists` | `bool` | `false` | Create `stream` on `subject` when missing (needs `stream`) |
+| `num_replicas` † | `int` | `1` | Replicas of a created stream |
+| `storage_type` † | `enum` | `file` | `file` or `memory`, for a created stream |
+| `max_bytes` † | `int` | `1GiB` | Size limit of a created stream (`0` or less is unlimited) |
+| `max_age` † | `duration` | `336h` | Message age limit of a created stream (`0s` is unlimited) |
+| `nak_delay` | `duration` | `0s` | The delay, and the first step of `nak_backoff`. `0s` redelivers at once |
+| `nak_backoff` | `enum` | `constant` | `constant`, `linear` (× n) or `exponential` (× 2^(n-1)) |
+| `nak_backoff_bloblang` | `bloblang` | | Returns the delay. Replaces `nak_backoff`, and falls back to it on an error |
+| `nak_delay_max` | `duration` | `0s` | Cap of the `nak_backoff` and `nak_backoff_bloblang` delay (`0s` is no cap) |
+| `nak_delay_until_header` | `string` | `nak_delay_until` | Header with a unix timestamp (seconds) until which a failed message is held |
+| `extract_tracing_map` | `bloblang` | | Bloblang mapping that extracts a tracing span from the message |
+
+Startup fails when `bind` is set without `stream` and `durable`, when there's no `subject` and no `bind`, when `create_if_not_exists` has no `stream`, or when `deliver` or `nak_backoff` isn't one of the values above.
+
+### Metadata
+
+Each message gets these as metadata, plus every header. JetStream's values win over a header with the same name:
+
+| Key | |
+|---|---|
+| `nats_subject` | Subject the message arrived on |
+| `nats_sequence_stream` | Stream sequence number |
+| `nats_sequence_consumer` | Consumer sequence number |
+| `nats_num_delivered` | Delivery count, 1 on the first delivery |
+| `nats_num_pending` | Messages still pending in the stream |
+| `nats_domain` | JetStream domain |
+| `nats_timestamp_unix_nano` | Server timestamp, in nanoseconds |
+
+## Retries with only the input
+
+[`config/pipeline-reject.yaml`](config/pipeline-reject.yaml) retries without republishing anything. A failed message is rejected, and the input NAKs it after `nak_delay`, grown by `nak_backoff` with the delivery count of the message (`nats_num_delivered`). The pipeline routes on that count: below `MAX_RETRIES` it rejects, then it dead letters.
+
+```mermaid
+flowchart LR
+    prod["producer.yaml<br/>order N every 2s"] --> pub([demo.in])
+    pub --> in["nats_jetstream_nak_delay<br/>nak_backoff"]
+    in --> work["simulated work<br/>succeeds SUCCESS_RATE of the time"]
+    work -- ok --> done([done.demo → DONE])
+    done --> fin["done.yaml<br/>logs, then drops"]
+    work -- failed, retries left --> rej["reject<br/>NAK with a growing delay"] --> in
+    work -- failed, no retries left --> dead([dead.demo → DEAD])
+    dead --> dlq["dlq.yaml<br/>nats_jetstream_nak_delay<br/>holds REDRIVE_AFTER"]
+    dlq -- redrives left --> pub
+    dlq -- no redrives left --> parked([parked, kept in DEAD])
+```
+
+```yaml
+input:
+  nats_jetstream_nak_delay:
+    nak_delay: 2s
+    nak_backoff: exponential   # 2s, 4s, 8s, …
+    nak_delay_max: 60s
+```
+
+The retry count is JetStream's, so it survives a restart. The trade-off is that a redelivery after `ack_wait` or a crash counts as a retry too.
+
+## Retries with your own schedule
+
+[`config/pipeline.yaml`](config/pipeline.yaml) keeps the schedule in the pipeline, the pattern our services use at Anova. A failed message is republished with a `nak_delay_until` header, and the input holds it until then:
 
 ```mermaid
 flowchart LR
@@ -37,77 +141,16 @@ flowchart LR
 2. The input receives the retry straight away. The pipeline sees that the time hasn't come, skips the work, and the `reject` output NAKs it. The input turns that NAK into `NakWithDelay` until `nak_delay_until`.
 3. When it's due, the work runs again. After `MAX_RETRIES` it goes to the dead letter.
 
-The backoff is a Bloblang mapping, so linear, exponential or anything else is a config change:
+The backoff is a Bloblang mapping in the pipeline, so linear, exponential or anything else is a config change, and `-w` applies it live. This works for any source, Kafka included, because the retry lives in NATS rather than in the source. The retry count is a header you own, so a redelivery after an ack-wait timeout or a restart doesn't count as a retry.
 
-| Env | Default | |
+| | `pipeline-reject.yaml` | `pipeline.yaml` |
 |---|---|---|
-| `RETRY_BACKOFF` | `exponential` | `exponential` is `RETRY_INTERVAL × 2^(n-1)`; `linear` is `RETRY_INTERVAL × n` |
-| `RETRY_INTERVAL` | `2` | First delay, in seconds |
-| `MAX_RETRY_INTERVAL` | `60` | Cap, in seconds |
-| `MAX_RETRIES` | `3` | Retries before the dead letter |
-| `REDRIVE_AFTER` | `15` | Seconds a dead letter waits before [`config/dlq.yaml`](config/dlq.yaml) redrives it |
-| `MAX_REDRIVES` | `1` | Redrives before a dead letter is parked (`config/dlq.yaml`) |
-| `SUCCESS_RATE` | `0.3` | Chance that the simulated work succeeds, for any message other than `fail` and `flaky` |
-| `LOG_LEVEL` | `DEBUG` | `DEBUG` shows each ack and delayed NAK; `INFO` only the retries |
+| Backoff | Input config: `constant`, `linear`, `exponential`, or Bloblang in `nak_backoff_bloblang` | Bloblang in the pipeline: any shape, changed live with `-w` |
+| Retry count | JetStream's delivery count | `num_retries` header the pipeline owns |
+| Per retry | NAK with a delay | Republish to `demo.retry` and ack |
+| Counts as a retry | Also a redelivery after `ack_wait` or a crash | Only a failure |
 
-This works for any source, Kafka included, because the retry lives in NATS rather than in the source. The retry count is a header you own, so a redelivery after an ack-wait timeout or a restart doesn't count as a retry.
-
-## Retries with backoff, with only the input
-
-[`config/pipeline-reject.yaml`](config/pipeline-reject.yaml) gets the same result without republishing anything. A failed message is rejected, and the input NAKs it after `nak_delay`, grown by `nak_backoff` with JetStream's delivery count of the message (`nats_num_delivered`). The pipeline routes on that count: below `MAX_RETRIES` it rejects, then it dead letters.
-
-```yaml
-input:
-  nats_jetstream_nak_delay:
-    nak_delay: 2s
-    nak_backoff: exponential   # 2s, 4s, 8s, …
-    nak_delay_max: 60s
-```
-
-Or any shape, in Bloblang. The expression sees the message and its metadata, so the delay can depend on a header too:
-
-```yaml
-    nak_backoff_bloblang: |
-      root = if @priority == "high" { 1 } else { [5 * 2.pow(@nats_num_delivered.number() - 1), 60].min() }
-```
-
-The order is: a future `nak_delay_until` header, then `nak_backoff_bloblang`, then `nak_backoff`. `nak_delay_max` caps the last two.
-
-| | `pipeline.yaml` | `pipeline-reject.yaml` |
-|---|---|---|
-| Backoff | Bloblang in the pipeline: any shape, changed live with `-w` | Input config: `constant`, `linear`, `exponential`, or Bloblang in `nak_backoff_bloblang` |
-| Retry count | `num_retries` header the pipeline owns | JetStream's delivery count |
-| Per retry | Republish to `demo.retry` and ack | NAK with a delay |
-| Counts as a retry | Only a failure | Also a redelivery after `ack_wait` or a crash |
-
-It reads the same `demo.>` subjects, stream and durable as `pipeline.yaml`, with the same env vars, and dead letters to `dead.demo` and completes to `done.demo`. So the producer, `dlq.yaml` and `done.yaml` serve both pipelines. Run one of the two at a time.
-
-## Configuration
-
-| Field | Default | Description |
-|---|---|---|
-| `urls` | | NATS server URLs |
-| `subject` | | Subject to consume from (wildcards allowed). Optional with `bind` |
-| `stream` | | Stream to consume from |
-| `durable` | | Durable consumer name |
-| `queue` | | Queue group to share a push consumer between instances |
-| `bind` | `false` | Bind to an existing consumer. Pull consumers are detected |
-| `deliver` | `all` | `all`, `last`, `last_per_subject` or `new` |
-| `ack_wait` | `30s` | How long NATS waits for an ack |
-| `max_ack_pending` | `1024` | Unacked messages before NATS pauses delivery |
-| `create_if_not_exists` | `false` | Create `stream` on `subject` when missing |
-| `num_replicas` | `1` | Replicas of a created stream |
-| `storage_type` | `file` | `file` or `memory` storage for a created stream |
-| `max_bytes` | `1GiB` | Size limit of a created stream (`0` or less is unlimited) |
-| `max_age` | `336h` | Message age limit of a created stream (`0s` is unlimited) |
-| `nak_delay_until_header` | `nak_delay_until` | Header holding a unix timestamp (seconds) until which a failed message is held |
-| `nak_delay` | `0s` | Delay used when that header is missing, invalid or in the past |
-| `nak_backoff` | `constant` | How `nak_delay` grows with the delivery count: `constant`, `linear` (× n) or `exponential` (× 2^(n-1)) |
-| `nak_backoff_bloblang` | | Bloblang that returns the delay, in seconds or as a duration string (`"90s"`). It sees the message and its metadata, replaces `nak_backoff`, and falls back to it on an error |
-| `nak_delay_max` | `0s` | Cap of that delay (`0s` is no cap) |
-| `extract_tracing_map` | | Bloblang mapping that extracts a tracing span from the message |
-
-Each message gets `nats_subject`, `nats_sequence_stream`, `nats_sequence_consumer`, `nats_num_delivered`, `nats_num_pending`, `nats_domain` and `nats_timestamp_unix_nano` as metadata, plus every header.
+Both read the same `demo.>` subjects and stream, and dead letter to `dead.demo` and complete to `done.demo`, so the producer, `dlq.yaml` and `done.yaml` serve both. Run one of the two at a time.
 
 ## Run the demo
 
@@ -115,9 +158,9 @@ Each message gets `nats_subject`, `nats_sequence_stream`, `nats_sequence_consume
 docker run -d --name demo-nats -p 4222:4222 nats:2.12-alpine -js
 go build -o bin/benthos ./cmd/benthos
 
-./bin/benthos run -w config/pipeline.yaml   # -w reloads it when the file changes
-# or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline.yaml
-# or, with only the input (same stream, same producer): ./bin/benthos run config/pipeline-reject.yaml
+./bin/benthos run -w config/pipeline-reject.yaml   # -w reloads it when the file changes
+# or: RETRY_BACKOFF=linear RETRY_INTERVAL=2 ./bin/benthos run -w config/pipeline-reject.yaml
+# or, with the schedule in the pipeline (same stream, same producer): ./bin/benthos run -w config/pipeline.yaml
 ```
 
 In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `order 1`, `order 2`, … every 2s (`PRODUCE_INTERVAL`):
@@ -126,11 +169,26 @@ In a second terminal, [`config/producer.yaml`](config/producer.yaml) publishes `
 ./bin/benthos run config/producer.yaml
 ```
 
+### Environment variables
+
+| Env | Default | |
+|---|---|---|
+| `RETRY_BACKOFF` | `exponential` | `exponential` is `RETRY_INTERVAL × 2^(n-1)`; `linear` is `RETRY_INTERVAL × n` |
+| `RETRY_INTERVAL` | `2` | First delay, in seconds |
+| `MAX_RETRY_INTERVAL` | `60` | Cap, in seconds |
+| `MAX_RETRIES` | `3` | Retries before the dead letter |
+| `REDRIVE_AFTER` | `15` | Seconds a dead letter waits before [`config/dlq.yaml`](config/dlq.yaml) redrives it |
+| `MAX_REDRIVES` | `1` | Redrives before a dead letter is parked (`config/dlq.yaml`; `0` never redrives) |
+| `SUCCESS_RATE` | `0.3` | Chance that the simulated work succeeds, for any message other than `fail` and `flaky` |
+| `LOG_LEVEL` | `DEBUG` | `DEBUG` shows each ack and delayed NAK; `INFO` only the retries |
+
 Each order succeeds 30% of the time (`SUCCESS_RATE`), so the pipeline log shows retries getting slower, then a success or the dead letter:
 
 ```text
-WARN  retry 1 of "order 3" in 2s: simulated failure
-WARN  retry 2 of "order 3" in 4s: simulated failure
+WARN  retry 1 of "order 3": simulated failure
+DEBU  nak demo.in "order 3", redelivery in 2s: simulated failure
+WARN  retry 2 of "order 3": simulated failure
+DEBU  nak demo.in "order 3", redelivery in 4s: simulated failure
 INFO  processed "order 3" after 2 retries
 ...
 ERROR giving up on "order 7" after 3 retries: simulated failure
@@ -138,7 +196,7 @@ ERROR giving up on "order 7" after 3 retries: simulated failure
 
 With the defaults, a message is dead lettered after 2 + 4 + 8 = 14s, and about 1 order in 4 gets there (0.7⁴), so the first one shows up in about half a minute.
 
-With `-w`, an edit to `config/pipeline.yaml` (say, the `.or(0.3)` default of `SUCCESS_RATE`, or the backoff mapping) is applied without a restart. Env vars are read at start, so change the defaults in the file instead.
+With `-w`, an edit to the pipeline config (say, the `.or(0.3)` default of `SUCCESS_RATE`, or the backoff mapping) is applied without a restart. Env vars are read at start, so change the defaults in the file instead.
 
 ### Dead letters
 
