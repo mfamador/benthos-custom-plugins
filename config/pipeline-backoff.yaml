@@ -15,6 +15,7 @@ input:
     subject: demo.>
     stream: DEMO
     durable: demo
+    queue: demo
     create_if_not_exists: true # no need for `nats stream add`
     # Only when a retry can't be published: then the message itself is NAKed.
     nak_delay: 5s
