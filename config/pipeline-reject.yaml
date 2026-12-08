@@ -4,10 +4,10 @@
 # A redelivery after ack_wait or a crash counts as a retry too.
 #
 #   RETRY_BACKOFF       exponential | linear | constant (default exponential)
-#   RETRY_INTERVAL      first delay in seconds     (default 5)
+#   RETRY_INTERVAL      first delay in seconds     (default 1)
 #   MAX_RETRY_INTERVAL  cap in seconds             (default 60)
-#   MAX_RETRIES         then dead letter           (default 5)
-#   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 30)
+#   MAX_RETRIES         then dead letter           (default 3)
+#   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 15)
 
 input:
   nats_jetstream_nak_delay:
@@ -16,7 +16,7 @@ input:
     stream: DEMO
     durable: demo
     create_if_not_exists: true
-    nak_delay: ${RETRY_INTERVAL:5}s
+    nak_delay: ${RETRY_INTERVAL:1}s
     nak_backoff: ${RETRY_BACKOFF:exponential}
     nak_delay_max: ${MAX_RETRY_INTERVAL:60}s
     # Or any shape, in Bloblang: seconds or a duration string. It replaces nak_backoff.
@@ -40,7 +40,7 @@ pipeline:
 output:
   switch:
     cases:
-      - check: 'errored() && @num_retries < env("MAX_RETRIES").number().or(5)'
+      - check: 'errored() && @num_retries < env("MAX_RETRIES").number().or(3)'
         output:
           reject: ${! error() }
           processors:
@@ -62,7 +62,7 @@ output_resources:
         num_retries: ${! @num_retries }
         redrives: ${! @redrives.or(0) }
         # config/dlq.yaml holds it until then, with the same input.
-        nak_delay_until: ${! (timestamp_unix() + env("REDRIVE_AFTER").number().or(30)).int64() }
+        nak_delay_until: ${! (timestamp_unix() + env("REDRIVE_AFTER").number().or(15)).int64() }
     processors:
       - log:
           level: ERROR

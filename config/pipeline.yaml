@@ -4,10 +4,10 @@
 # backoff, so it can be linear or exponential.
 #
 #   RETRY_BACKOFF       exponential | linear      (default exponential)
-#   RETRY_INTERVAL      first delay in seconds     (default 5)
+#   RETRY_INTERVAL      first delay in seconds     (default 1)
 #   MAX_RETRY_INTERVAL  cap in seconds             (default 60)
-#   MAX_RETRIES         then dead letter           (default 5)
-#   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 30)
+#   MAX_RETRIES         then dead letter           (default 3)
+#   REDRIVE_AFTER       seconds before config/dlq.yaml redrives a dead letter (default 15)
 
 input:
   nats_jetstream_nak_delay:
@@ -45,7 +45,7 @@ output:
       - check: '@time_to_process > 0'
         output:
           reject: "not due for ${! @time_to_process }s"
-      - check: 'errored() && @num_retries < env("MAX_RETRIES").number().or(5)'
+      - check: 'errored() && @num_retries < env("MAX_RETRIES").number().or(3)'
         output:
           resource: retry
       - check: errored()
@@ -66,7 +66,7 @@ output_resources:
     processors:
       - mapping: |
           let n = @num_retries + 1
-          let base = env("RETRY_INTERVAL").number().or(5)
+          let base = env("RETRY_INTERVAL").number().or(1)
           let delay = if env("RETRY_BACKOFF").or("exponential") == "linear" {
             $base * $n
           } else {
@@ -87,7 +87,7 @@ output_resources:
         num_retries: ${! @num_retries }
         redrives: ${! @redrives.or(0) }
         # config/dlq.yaml holds it until then, with the same input.
-        nak_delay_until: ${! (timestamp_unix() + env("REDRIVE_AFTER").number().or(30)).int64() }
+        nak_delay_until: ${! (timestamp_unix() + env("REDRIVE_AFTER").number().or(15)).int64() }
     processors:
       - log:
           level: ERROR
