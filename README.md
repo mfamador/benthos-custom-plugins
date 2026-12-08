@@ -89,6 +89,30 @@ Each message gets these as metadata, plus every header. JetStream's values win o
 | `nats_domain` | JetStream domain |
 | `nats_timestamp_unix_nano` | Server timestamp, in nanoseconds |
 
+## The pipelines
+
+Five configs in [`config/`](config), each its own Benthos process. Two of them (`pipeline-reject.yaml` and `pipeline.yaml`) do the same job two ways, so run one of the two (they share the durable consumer `demo`):
+
+| Config | Input | Output | Role |
+|---|---|---|---|
+| [`producer.yaml`](config/producer.yaml) | `generate`: `order N` every `PRODUCE_INTERVAL` (2s) | `nats_jetstream` to `demo.in` | Gives the pipeline something to retry |
+| [`pipeline-reject.yaml`](config/pipeline-reject.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `reject` to retry; `nats` to `dead.demo` and `done.demo` | Does the work, and the **input** backs off |
+| [`pipeline.yaml`](config/pipeline.yaml) | `nats_jetstream_nak_delay` on `demo.>`, stream `DEMO`, durable `demo` | `nats_jetstream` to `demo.retry`; `reject` until due; `nats` to `dead.demo` and `done.demo` | Does the work, and the **pipeline** owns the schedule |
+| [`dlq.yaml`](config/dlq.yaml) | `nats_jetstream_nak_delay` on `dead.>`, stream `DEAD`, durable `dlq` | `nats_jetstream` back to `demo.in`; `drop` when parked; `reject` until due | Holds dead letters, redrives them, then parks them |
+| [`done.yaml`](config/done.yaml) | `nats_jetstream_nak_delay` on `done.>`, stream `DONE` (24h), durable `done`, queue `done` | `drop` | Logs what reached the end, then drops it |
+
+```mermaid
+flowchart LR
+    prod["producer.yaml"] --> demo[("DEMO<br/>demo.>")]
+    demo --> pipe["pipeline-reject.yaml<br/>or pipeline.yaml"]
+    pipe -- ok --> doneS[("DONE<br/>done.>")] --> done["done.yaml"]
+    pipe -- retries used up --> deadS[("DEAD<br/>dead.>")] --> dlq["dlq.yaml"]
+    dlq -- redrive --> demo
+    pipe -. retry: NAK or republish .-> demo
+```
+
+Every consumer uses `nats_jetstream_nak_delay` with `create_if_not_exists`, so each creates its stream on start. The pipelines publish to `dead.demo` and `done.demo` with the plain `nats` output, and a stream only keeps messages published after it exists, so **start `done.yaml` and `dlq.yaml` before the pipeline**, and the producer last.
+
 ## Retries with only the input
 
 [`config/pipeline-reject.yaml`](config/pipeline-reject.yaml) retries without republishing anything. A failed message is rejected, and the input NAKs it after `nak_delay`, grown by `nak_backoff` with the delivery count of the message (`nats_num_delivered`). The pipeline routes on that count: below `MAX_RETRIES` it rejects, then it dead letters.
