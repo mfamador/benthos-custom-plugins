@@ -15,7 +15,6 @@ input:
     subject: demo.>
     stream: DEMO
     durable: demo
-    queue: demo
     create_if_not_exists: true
     nak_delay: ${RETRY_INTERVAL:2}s
     nak_backoff: ${RETRY_BACKOFF:exponential}
